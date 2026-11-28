@@ -59,7 +59,10 @@ export class Session {
       this.ctx.createMediaElementSource(this.audio).connect(this.audioGain);
       this.audioGain.connect(engine.master);
     }
-    this.lanes = players.map(p => ({ player: p, track: this.tracks[p.trackIndex] }));
+    this.lanes = players.map(p => {
+      const ids = (Array.isArray(p.trackIndex) ? p.trackIndex : [p.trackIndex]).filter(i => this.tracks[i]);
+      return { player: p, track: this.combineTracks(ids), trackIds: ids };
+    });
     if (!this.lanes.length) {
       const vol = s.volumes || {};
       const tr = this.tracks.find(t => (vol[t.i] ?? 0.7) > 0) || this.tracks[0];
@@ -68,6 +71,24 @@ export class Session {
     this.passes = [];
     this.paused = false;
     this.running = false;
+  }
+
+  // Several fragments sung as one part: notes merged in time order, overlaps trimmed.
+  combineTracks(ids) {
+    if (ids.length === 1) return this.tracks[ids[0]];
+    const all = ids.flatMap(i => this.tracks[i].notes.map(n => ({ ...n, line: i * 100000 + n.line }))).sort((a, b) => a.t0 - b.t0);
+    const notes = [];
+    for (const n of all) {
+      const prev = notes[notes.length - 1];
+      if (prev && n.t0 < prev.t1 - 1e-3) {
+        if (n.t0 - prev.t0 < 1e-3) continue;
+        prev.t1 = n.t0;
+      }
+      notes.push(n);
+    }
+    let lo = 127, hi = 0;
+    for (const n of notes) { lo = Math.min(lo, n.midi); hi = Math.max(hi, n.midi); }
+    return { i: -1, name: ids.map(i => this.tracks[i].name).join(' + '), range: [lo, hi], notes };
   }
 
   async init() {
@@ -415,7 +436,7 @@ export class Session {
     // other voices as ghosts
     if (this.settings.ghosts) {
       for (const tr of this.tracks) {
-        if (tr === lane.track) continue;
+        if (tr === lane.track || lane.trackIds?.includes(tr.i)) continue;
         g.fillStyle = 'rgba(160,170,255,0.10)';
         for (const n of tr.notes) {
           if (n.t1 < tL || n.t0 > tR || n.midi < lo || n.midi > hi) continue;

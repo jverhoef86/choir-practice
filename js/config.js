@@ -2,4 +2,4 @@
 export const SCAN_SERVER = 'https://choir-practice-scan-883708947163.us-central1.run.app';
 
 // Shown in the app; keep in step with VERSION in sw.js.
-export const APP_VERSION = '4 (scan)';
+export const APP_VERSION = '6';

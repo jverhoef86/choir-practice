@@ -28,7 +28,7 @@ USER ubuntu
 ENV HOME=/home/ubuntu \
     TESSDATA_PREFIX=/opt/tessdata \
     GDK_SCALE=1 \
-    JAVA_TOOL_OPTIONS="-Djava.awt.headless=true -Xmx2800m" \
+    JAVA_TOOL_OPTIONS="-Djava.awt.headless=true -Xmx6g" \
     AUDIVERIS=/opt/audiveris/bin/Audiveris \
     AUDIVERIS_VERSION=${AUDIVERIS_VERSION} \
     OCR_LANGS=eng+nld+deu+fra+lat+ita+spa

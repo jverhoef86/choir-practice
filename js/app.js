@@ -219,20 +219,36 @@ async function openSong(id, err = '') {
   }
   await refreshDevices();
   renderSetup(err);
+  // Resume a scan that was still running when the app was closed.
+  if (rec.scanJob && !rec.files.score && Date.now() - rec.scanJob.at < 55 * 60e3 && !scanJob) startScan();
 }
+
+// A singer's part: one voice, or several fragments combined (stored as a number or an array).
+function voicesOf(pid) {
+  const v = state.settings?.playerVoices[pid];
+  const n = state.song?.tracks.length || 0;
+  return (Array.isArray(v) ? v : [v]).filter(i => Number.isInteger(i) && i >= 0 && i < n);
+}
+const spanText = t => {
+  const M = state.song.measures;
+  return t.span ? `m. ${M[t.span[0]]?.number ?? ''}–${M[t.span[1]]?.number ?? ''}` : '';
+};
 
 function playerRow(p) {
   const s = state.settings, tracks = state.song?.tracks || [];
-  const v = s.playerVoices[p.id] ?? -1;
+  const sel = voicesOf(p.id);
+  const v = sel.length === 1 ? sel[0] : -1;
   const devs = state.devices;
   const hasLabels = devs.some(d => d.label);
   return `<div class="player" data-pid="${p.id}">
     <input type="color" value="${esc(p.color)}" data-pf="color" title="Colour">
     <input class="pname" value="${esc(p.name)}" data-pf="name" title="Name">
     <select data-pf="voice" title="Voice part">
-      <option value="-1"${v < 0 ? ' selected' : ''}>— not singing —</option>
-      ${tracks.map((t, i) => `<option value="${i}"${i === v ? ' selected' : ''}>${esc(t.name)}</option>`).join('')}
+      <option value="-1"${!sel.length ? ' selected' : ''}>— not singing —</option>
+      ${sel.length > 1 ? `<option value="combo" selected>Combined: ${esc(sel.map(i => tracks[i].name).join(' + ')).slice(0, 60)}</option>` : ''}
+      ${tracks.map((t, i) => `<option value="${i}"${i === v ? ' selected' : ''}>${esc(t.name)}${tracks.length > 4 ? ' · ' + spanText(t) : ''}</option>`).join('')}
     </select>
+    ${tracks.length > 1 ? '<button class="ghost small" data-act="combine" title="Sing several voice fragments as one part (useful after scanning)">⊕ Combine</button>' : ''}
     <select data-pf="deviceId" title="Microphone">
       <option value="">Default microphone</option>
       ${devs.filter(d => d.deviceId && d.deviceId !== 'default').map((d, i) => `<option value="${esc(d.deviceId)}"${d.deviceId === p.deviceId ? ' selected' : ''}>${esc(d.label || (hasLabels ? '' : 'Microphone ' + (i + 1)))}</option>`).join('')}
@@ -250,7 +266,7 @@ function playerRow(p) {
 function mixRow(t, i) {
   const vol = state.settings.volumes[i] ?? 0.7;
   return `<div class="mix-row">
-    <span class="tname">${esc(t.name)}</span>
+    <span class="tname">${esc(t.name)}${state.song.tracks.length > 4 ? ` <small>${spanText(t)}</small>` : ''}</span>
     <span class="range">${midiName(t.range[0])}–${midiName(t.range[1])}</span>
     <input type="range" min="0" max="1" step="0.05" value="${vol}" data-vol="${i}">
   </div>`;
@@ -399,7 +415,7 @@ async function toggleTest(pid, btn) {
 
 function setMix(mode) {
   const s = state.settings, n = state.song?.tracks.length || 0;
-  const mine = new Set(players.map(p => s.playerVoices[p.id]).filter(v => v >= 0));
+  const mine = new Set(players.flatMap(p => voicesOf(p.id)));
   for (let i = 0; i < n; i++) {
     if (mode === 'all') s.volumes[i] = 0.7;
     else if (mode === 'mine') s.volumes[i] = mine.size ? (mine.has(i) ? 0.8 : 0) : 0.7;
@@ -415,8 +431,8 @@ async function startSinging() {
   stopTests();
   await saveSettings();
   const singers = players
-    .filter(p => (s.playerVoices[p.id] ?? -1) >= 0 && s.playerVoices[p.id] < song.tracks.length)
-    .map(p => ({ ...p, trackIndex: s.playerVoices[p.id] }));
+    .filter(p => voicesOf(p.id).length)
+    .map(p => ({ ...p, trackIndex: voicesOf(p.id) }));
   state.screen = 'sing';
   renderSing();
   const canvas = document.getElementById('stage');
@@ -509,7 +525,37 @@ const actions = {
     if (rec && confirm(`Delete “${rec.title}” and its files from this browser?`)) { await store.deleteSong(rec.id); showLibrary(); }
   },
   scan: () => startScan(),
-  'scan-cancel': b => { if (scanJob) scanJob.cancelled = true; b.closest('.overlay').remove(); },
+  combine: b => {
+    const pid = b.closest('.player').dataset.pid;
+    const p = players.find(x => x.id === pid);
+    const sel = new Set(voicesOf(pid));
+    const tracks = state.song.tracks;
+    const ov = document.createElement('div');
+    ov.className = 'overlay';
+    ov.innerHTML = `<div class="scan-box combine-box">
+      <h2>Combine voice parts for ${esc(p.name)}</h2>
+      <p class="hint">Scanned scores often split one voice into pieces (for example one per page). Tick every piece that belongs to the part you sing. They are played and scored as one part.</p>
+      <div class="combine-list">${tracks.map((t, i) => `<label class="check"><input type="checkbox" data-combo="${i}" ${sel.has(i) ? 'checked' : ''}> <span>${esc(t.name)} <small>${spanText(t)} · ${midiName(t.range[0])}–${midiName(t.range[1])}</small></span></label>`).join('')}</div>
+      <div class="row center"><button class="primary" data-act="combine-done" data-pid="${pid}">Done</button><button class="ghost" data-act="combine-cancel">Cancel</button></div>
+    </div>`;
+    app.appendChild(ov);
+  },
+  'combine-cancel': b => b.closest('.overlay').remove(),
+  'combine-done': b => {
+    const ov = b.closest('.overlay');
+    const ids = [...ov.querySelectorAll('[data-combo]:checked')].map(el => +el.dataset.combo);
+    state.settings.playerVoices[b.dataset.pid] = ids.length === 0 ? -1 : ids.length === 1 ? ids[0] : ids;
+    ov.remove();
+    saveSettingsSoon();
+    renderSetup();
+  },
+  'scan-cancel': async b => {
+    if (scanJob) scanJob.cancelled = true;
+    b.closest('.overlay').remove();
+    keepAwake(false);
+    const rec = state.rec && await store.getSong(state.rec.id);
+    if (rec?.scanJob) { delete rec.scanJob; delete state.rec.scanJob; await store.putSong(rec); }
+  },
   'download-score': () => {
     const f = state.rec.files.score;
     const a = document.createElement('a');
@@ -633,6 +679,7 @@ function onField(e) {
     if (!p) return;
     const f = el.dataset.pf;
     if (f === 'voice') {
+      if (el.value === 'combo') return;
       const v = parseInt(el.value);
       s.playerVoices[pid] = v;
       if (v >= 0) p.lastVoice = state.song.tracks[v].name;
@@ -685,9 +732,19 @@ async function startScan() {
   const rec = state.rec;
   const src = rec?.files.pdf;
   if (!src) return;
-  if (rec.files.score && !confirm('Replace the current notes with a new scan of the sheet music?')) return;
+  // A scan of this song that is still running on the server (app was closed or the phone locked)?
+  const pending = rec.scanJob && Date.now() - rec.scanJob.at < 55 * 60e3 ? rec.scanJob.id : null;
+  if (!pending && rec.files.score && !confirm('Replace the current notes with a new scan of the sheet music?')) return;
   if (scanJob) scanJob.cancelled = true;
-  const job = (scanJob = { cancelled: false });
+  const job = (scanJob = { cancelled: false, recId: rec.id });
+  keepAwake(true);
+  const setScanJob = async value => {
+    const fresh = await store.getSong(rec.id);
+    if (!fresh) return;
+    if (value) fresh.scanJob = value; else delete fresh.scanJob;
+    await store.putSong(fresh);
+    if (state.rec?.id === rec.id) { if (value) state.rec.scanJob = value; else delete state.rec.scanJob; }
+  };
   const ov = document.createElement('div');
   ov.className = 'overlay';
   ov.innerHTML = `<div class="scan-box">
@@ -719,13 +776,21 @@ async function startScan() {
       await sleep(5000);
     }
     if (job.cancelled) return;
+    let id = null;
+    if (pending) {
+      const r = await fetch(`${SCAN_SERVER}/jobs/${pending}`, { cache: 'no-store' }).catch(() => null);
+      const st = r && r.ok ? await r.json().catch(() => null) : null;
+      if (st && st.status !== 'error') id = pending;
+      else await setScanJob(null);
+    }
+    if (!id) {
     // Cost guard: show this month's free scan time and ask before starting.
     const u = info.usage || {};
     if (!u.ok) throw new Error('Scanning is paused because the server could not check its monthly usage (this protects you against costs).');
     const left = u.cap_min - u.used_min;
     if (left < 20) throw new Error(`This month's free scan time is used up (${u.used_min} of ${u.cap_min} minutes). Scanning is paused until next month, so no costs are made.`);
     ov.querySelector('.scan-bar').classList.add('idle');
-    set('Ready to scan', `Free scan time this month: ${u.used_min} of ${u.cap_min} minutes used. A scan takes about 1–5 minutes. It runs on your Google Cloud free tier, and the server stops scanning before the free limit is reached, so this costs nothing.`);
+    set('Ready to scan', `Free scan time this month: ${u.used_min} of ${u.cap_min} minutes used. A scan takes about 2 minutes per page. It runs on your Google Cloud free tier, and the server stops scanning before the free limit is reached, so this costs nothing.`);
     const go = await new Promise(res => {
       const row = ov.querySelector('.row');
       const b = document.createElement('button');
@@ -743,7 +808,9 @@ async function startScan() {
     fd.append('file', src.blob, 'score' + ext);
     const up = await fetch(SCAN_SERVER + '/scan', { method: 'POST', body: fd });
     if (!up.ok) throw new Error((await up.json().catch(() => ({}))).detail || `Upload failed (${up.status}).`);
-    const { job: id } = await up.json();
+    id = (await up.json()).job;
+    await setScanJob({ id, at: Date.now() });
+    }
     // Keep one request open while the scan runs: Cloud Run only gives the server CPU during requests.
     const hold = () => { if (!job.cancelled && !job.done) fetch(`${SCAN_SERVER}/jobs/${id}/wait`, { cache: 'no-store' }).then(r => r.json()).then(r => { if (r.status === 'timeout') hold(); }).catch(() => setTimeout(hold, 3000)); };
     hold();
@@ -762,7 +829,8 @@ async function startScan() {
         continue;
       }
       if (s.status === 'queued') set('Waiting in line…', s.ahead ? `${s.ahead} other scan(s) first.` : '');
-      else if (s.status === 'running') set(`Reading the notes… ${mmss(s.elapsed)}`, [s.sheet ? `Page ${s.sheet}` : '', STEP_TEXT[s.step] || ''].filter(Boolean).join(': ') + ' · A few pages usually take 1–4 minutes.');
+      else if (s.status === 'running' && s.phase === 'checking') set(`Checking the pages… ${mmss(s.elapsed)}`, s.sheet ? `Looking for music staves on page ${s.sheet}.` : '');
+      else if (s.status === 'running') set(`Reading the notes… ${mmss(s.elapsed)}`, [s.sheet ? `Page ${s.sheet}${s.pages ? ' of ' + s.pages.total : ''}` : '', STEP_TEXT[s.step] || ''].filter(Boolean).join(': ') + (s.pages?.skipped?.length ? ` · Skipping page ${s.pages.skipped.join(', ')} (no music)` : '') + ' · About 2 minutes per page. Keep this screen open: the scan pauses while the app is closed and continues when you open the song again.');
       else if (s.status === 'error') throw new Error(s.error || 'Scanning failed.');
       else if (s.status === 'done') {
         job.done = true;
@@ -776,18 +844,22 @@ async function startScan() {
         fresh.files.score = fileRec(file);
         fresh.trackNames = song.tracks.map(t => t.name);
         fresh.settings = null;
+        delete fresh.scanJob;
         await store.putSong(fresh);
         if (job.cancelled) return;
         ov.remove();
         if (state.rec?.id === rec.id && state.screen === 'setup') await openSong(rec.id);
-        toast(`Found ${song.tracks.length} voice(s) and ${song.measures.length} measures. Scanning is never perfect: compare with the sheet music. The tempo isn't read from the page: set it under Practice → Timing & sync if needed.`, 10000);
+        const skipped = s.info?.pages?.skipped?.length ? ` Skipped page ${s.info.pages.skipped.join(', ')} (no music).` : '';
+        const frag = song.tracks.length > 6 ? ' The voices came out in pieces: use ⊕ Combine next to a singer to join the pieces of one part.' : '';
+        toast(`Found ${song.tracks.length} voice part(s) and ${song.measures.length} measures.${skipped}${frag} Scanning is never perfect: compare with the sheet music. The tempo isn't read from the page: set it under Practice → Timing & sync if needed.`, 10000);
         return;
       }
     }
   } catch (e) {
-    if (!job.cancelled) fail(e.message);
+    if (!job.cancelled) { fail(e.message); await setScanJob(null).catch(() => {}); }
   } finally {
     job.done = true;
+    if (state.screen !== 'sing') keepAwake(false);
     if (scanJob === job) scanJob = null;
   }
 }

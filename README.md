@@ -26,12 +26,16 @@ The offline cache is switched off on localhost. When you publish changes, bump `
 ## PDF or photo only? Scan it
 Add a song with just a PDF or a photo of the sheet music and press **Scan the sheet music for notes**.
 The file is sent to the scan server in [`scan-server/`](scan-server) (Audiveris on Google Cloud Run), which reads the
-notes, rhythms and lyrics and sends back a MusicXML file. It takes about 1–5 minutes, plus a minute or two to wake the
-server up. Scanning is never perfect: compare the result with the sheet music. You can download the notes file, fix it
-in MuseScore and add it back.
+notes, rhythms and lyrics and sends back a MusicXML file. Pages without music (title or text pages) are skipped automatically. It takes about a minute per page, plus a minute or two
+to wake the server up. Scanning is never perfect: compare the result with the sheet music. You can download the notes
+file, fix it in MuseScore and add it back.
+
+Complex scores (divisi, solos, piano, staves that change from page to page) often come back with each voice split into
+pieces, for example one per page. Use **⊕ Combine** next to a singer to tick all the pieces of your part; each piece
+shows which measures it covers.
 
 **Costs:** the server is set up to stay inside Google Cloud's free tier. It stops accepting scans when this month's
-scan time reaches 600 minutes (about 40% of the free tier), runs at most one small instance that sleeps when unused,
+scan time reaches 500 minutes (at most about two thirds of the free tier), runs at most one small instance that sleeps when unused,
 and a budget alert emails at the first cent of real cost. Before every scan the app shows how much free scan time is
 used this month. See [`scan-server/README.md`](scan-server/README.md).
 

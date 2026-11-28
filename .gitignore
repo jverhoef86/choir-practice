@@ -1,5 +1,4 @@
-_test.pdf
+_test*
 .claude/
 node_modules/
-_test-score.svg
 __pycache__/

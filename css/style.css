@@ -206,3 +206,8 @@ label.tempo { flex-direction: row; align-items: center; gap: 8px; color: var(--m
 .scan-status { font-weight: 600; margin: 4px 0; }
 .pdf-img { display: block; margin: 0 auto; max-width: none; background: #fff; }
 .version { font-size: 12px; font-weight: 500; letter-spacing: 0; color: var(--muted); vertical-align: middle; margin-left: 6px; }
+.combine-box { width: min(560px, 94vw); text-align: left; }
+.combine-box h2 { text-align: center; }
+.combine-list { max-height: 50vh; overflow: auto; display: flex; flex-direction: column; gap: 6px; margin: 10px 0; padding-right: 4px; }
+.combine-list label { align-items: flex-start; }
+.combine-list small, .mix-row .tname small { color: var(--muted); font-weight: 400; }

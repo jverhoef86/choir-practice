@@ -308,7 +308,7 @@ function splitLines(notes) {
 }
 
 function buildSong({ title, tracks, measures, tempos, timeSigs }) {
-  tempos = tempos.filter(t => t.bpm > 0).sort((a, b) => a.beat - b.beat);
+  tempos = tempos.filter(t => t.bpm >= 20 && t.bpm <= 300).sort((a, b) => a.beat - b.beat); // scans can produce nonsense tempos
   tempos = tempos.filter((t, i) => i === tempos.length - 1 || tempos[i + 1].beat - t.beat > 1e-6);
   if (!tempos.length) tempos.push({ beat: 0, bpm: 100 });
   if (tempos[0].beat > 0) tempos.unshift({ beat: 0, bpm: tempos[0].bpm });
@@ -328,6 +328,9 @@ function buildSong({ title, tracks, measures, tempos, timeSigs }) {
     t.range = [lo, hi];
   }
   if (!measures.length) for (let b = 0, i = 1; b < endBeat; b += 4, i++) measures.push({ number: String(i), beat: b });
+  // Which measures each voice covers (scans of complex scores split voices into fragments)
+  const mAt = beat => { let k = 0; for (let i = 0; i < measures.length; i++) { if (measures[i].beat <= beat + 1e-6) k = i; else break; } return k; };
+  for (const t of tracks) t.span = [mAt(t.notes[0].start), mAt(t.notes[t.notes.length - 1].end - 1e-3)];
   return { title, tracks, measures, tempos, timeSigs, endBeat };
 }
 

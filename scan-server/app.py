@@ -34,10 +34,10 @@ AUDIVERIS = os.environ.get("AUDIVERIS", "/opt/audiveris/bin/Audiveris")
 LANGS = os.environ.get("OCR_LANGS", "eng")
 WORK = os.environ.get("WORK_DIR", "/tmp/jobs")
 MAX_BYTES = 40 * 1024 * 1024
-TIMEOUT = int(os.environ.get("JOB_TIMEOUT", 15 * 60))
+TIMEOUT = int(os.environ.get("JOB_TIMEOUT", 25 * 60))
 MAX_WAITING = 3
 USAGE_BUCKET = os.environ.get("USAGE_BUCKET", "")
-CAP_SECONDS = int(os.environ.get("USAGE_CAP_MINUTES", 600)) * 60
+CAP_SECONDS = int(os.environ.get("USAGE_CAP_MINUTES", 500)) * 60
 OVERHEAD = 90  # seconds counted extra per scan (start-up, uploads, polling)
 KEEP = 60 * 60
 EXTS = {".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"}
@@ -140,39 +140,91 @@ def worker():
             run_job(job)
 
 
-def run_job(job):
-    job["status"] = "running"
-    job["started"] = time.time()
-    out = os.path.join(job["dir"], "out")
-    cmd = [
-        AUDIVERIS, "-batch", "-transcribe", "-export", "-output", out,
-        "-constant", f"org.audiveris.omr.text.Language.defaultSpecification={LANGS}",
-        "--", job["input"],
-    ]
+STEP_RE = re.compile(r"(LOAD|BINARY|SCALE|GRID|HEADERS|STEM_SEEDS|BEAMS|LEDGERS|HEADS|STEMS|REDUCTION|CUE_BEAMS|TEXTS|MEASURES|CHORDS|CURVES|SYMBOLS|LINKS|RHYTHMS|PAGE)")
+SHEET_RE = re.compile(r"\[\w+#(\d+)\]")
+
+
+def run_audiveris(job, args, deadline, phase):
+    """Run Audiveris once; returns (sheet numbers seen, sheet numbers that failed)."""
+    job["phase"] = phase
+    proc = subprocess.Popen([AUDIVERIS, "-batch", *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    timer = threading.Timer(max(1, deadline - time.time()), proc.kill)
+    timer.start()
+    seen, failed = set(), set()
+    any_fail = False
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
-        timer = threading.Timer(TIMEOUT, proc.kill)
-        timer.start()
         for line in proc.stdout:
             line = line.rstrip()
             if not line or line.startswith("Picked up JAVA_TOOL_OPTIONS"):
                 continue
             job["log"].append(line)
-            m = re.search(r"[Ss]heet#(\d+)", line)
+            print(f"[job {job['id'][:8]}] {line}", flush=True)  # also kept in Cloud Logging
+            m = SHEET_RE.search(line)
             if m:
-                job["sheet"] = int(m.group(1))
-            m = re.search(r"\b(LOAD|BINARY|SCALE|GRID|HEADERS|STEM_SEEDS|BEAMS|LEDGERS|HEADS|STEMS|REDUCTION|CUE_BEAMS|TEXTS|MEASURES|CHORDS|CURVES|SYMBOLS|LINKS|RHYTHMS|PAGE)\b", line)
+                n = int(m.group(1))
+                seen.add(n)
+                job["sheet"] = n
+                if "Error processing stub" in line:
+                    failed.add(n)
+            if "Error processing stub" in line:
+                any_fail = True
+            m = STEP_RE.search(line)
             if m:
                 job["step"] = m.group(1)
         proc.wait()
+    finally:
         timer.cancel()
-        files = [f for f in glob.glob(os.path.join(out, "**", "*"), recursive=True)
-                 if f.lower().endswith((".mxl", ".musicxml", ".xml")) and os.path.isfile(f)]
+    if not seen:  # single-image input: Audiveris logs "[score]" without a sheet number
+        seen = {1}
+        if any_fail:
+            failed = {1}
+    return seen, failed
+
+
+def run_job(job):
+    """Two passes: find pages that have staves (fast), then transcribe only those.
+    In batch mode Audiveris exports nothing when any page fails (e.g. a title page)."""
+    job["status"] = "running"
+    job["started"] = time.time()
+    deadline = job["started"] + TIMEOUT
+    d = job["dir"]
+    try:
+        seen, failed = run_audiveris(job, ["-step", "GRID", "-output", os.path.join(d, "check"), "--", job["input"]], deadline, "checking")
+        good = sorted(seen - failed)
+        if not good:
+            raise RuntimeError("No music staves were found on any page. Try a sharper scan or a PDF exported directly from notation software.")
+        job["pages"] = {"total": len(seen), "music": len(good), "skipped": sorted(failed)}
+        files = []
+        for attempt in range(2):
+            out = os.path.join(d, f"out{attempt}")
+            args = ["-transcribe", "-export"]
+            if failed and len(seen) > 1:
+                args += ["-sheets", *[str(n) for n in good]]
+            args += ["-output", out, "-constant", f"org.audiveris.omr.text.Language.defaultSpecification={LANGS}",
+                     # Dense pages can need more than Audiveris' default 120 s per step on a cloud CPU
+                     "-constant", "org.audiveris.omr.Main.sheetStepTimeOut=600"]
+            # Note: Book.processAllStubsInParallel is faster but crashes intermittently in 5.11 (NPE on sheet parameters).
+            _, failed2 = run_audiveris(job, args + ["--", job["input"]], deadline, "reading")
+            files = [f for f in glob.glob(os.path.join(out, "**", "*"), recursive=True)
+                     if f.lower().endswith((".mxl", ".musicxml", ".xml")) and os.path.isfile(f)]
+            if files or time.time() >= deadline:
+                break
+            # Some page failed in a later step: try once more without it.
+            failed2 &= set(good)
+            if not failed2:
+                break
+            failed |= failed2
+            good = [n for n in good if n not in failed2]
+            job["pages"]["skipped"] = sorted(failed)
+            job["pages"]["music"] = len(good)
+            if not good:
+                break
         if not files:
-            if time.time() - job["started"] >= TIMEOUT:
+            if time.time() >= deadline:
                 raise RuntimeError("Recognition took too long and was stopped.")
             raise RuntimeError("No music could be recognised. Try a sharper scan or a PDF exported directly from notation software.")
         job["result"], job["info"] = merge_scores(sorted(files, key=natural_key))
+        job["info"]["pages"] = job["pages"]
         job["status"] = "done"
     except Exception as e:  # noqa: BLE001
         job["status"] = "error"
@@ -284,7 +336,7 @@ async def scan(file: UploadFile = File(...)):
             f.write(chunk)
     jobs[jid] = {
         "id": jid, "status": "queued", "created": time.time(), "dir": d, "input": path,
-        "log": collections.deque(maxlen=200), "sheet": 0, "step": "",
+        "log": collections.deque(maxlen=5000), "sheet": 0, "step": "",
     }
     work_queue.put(jid)
     return {"job": jid}
@@ -301,7 +353,7 @@ def job_status(jid: str):
         "status": job["status"],
         "ahead": ahead if job["status"] == "queued" else 0,
         "elapsed": round((job.get("finished") or now) - (job.get("started") or now)),
-        "sheet": job["sheet"], "step": job["step"],
+        "sheet": job["sheet"], "step": job["step"], "phase": job.get("phase", ""), "pages": job.get("pages"),
         "last": job["log"][-1] if job["log"] else "",
         "error": job.get("error"), "info": job.get("info"),
     }
