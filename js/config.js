@@ -1,0 +1,2 @@
+// Address of the scan server (Audiveris on Google Cloud Run) that turns sheet music PDFs/photos into notes.
+export const SCAN_SERVER = 'https://choir-practice-scan-883708947163.us-central1.run.app';

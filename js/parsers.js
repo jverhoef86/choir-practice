@@ -139,7 +139,7 @@ export function parseMusicXML(xml) {
             let lyric = '';
             const ly = child(el, 'lyric');
             if (ly) {
-              lyric = children(ly, 'text').map(text).join(' ');
+              lyric = children(ly, 'text').map(text).join(' ').normalize('NFKC'); // OCR can return ligatures such as "ﬂ"
               const syl = text(child(ly, 'syllabic'));
               if (lyric && (syl === 'begin' || syl === 'middle')) lyric += '-';
             }
@@ -252,7 +252,7 @@ export function parseMIDI(buffer) {
     for (const ch of chans) {
       const notes = monophonize(byCh[ch]);
       for (const ly of lyrics) {
-        const txt = ly.text.replace(/[\r\n\/\\]/g, '').trim();
+        const txt = ly.text.replace(/[\r\n\/\\]/g, '').trim().normalize('NFKC');
         if (!txt) continue;
         const beat = ly.tick / division;
         const n = notes.find(n => Math.abs(n.start - beat) < 0.05);
@@ -314,6 +314,12 @@ function buildSong({ title, tracks, measures, tempos, timeSigs }) {
   if (tempos[0].beat > 0) tempos.unshift({ beat: 0, bpm: tempos[0].bpm });
   if (!timeSigs.length) timeSigs.push({ beat: 0, num: 4, den: 4 });
   tracks = tracks.filter(t => t.notes.length);
+  // Scanned scores often have no useful part names: call 4 unnamed voices Soprano/Alto/Tenor/Bass.
+  const base = t => t.name.split(' – ')[0].trim();
+  const generic = n => /^(p\d+|part\s*\d*|voice\s*\d*|voix|stem|staff\s*\d*|track\s*\d+|instrument\s*\d*|unnamed.*|)$/i.test(n);
+  if (tracks.length === 4 && (tracks.every(t => generic(base(t))) || new Set(tracks.map(base)).size === 1)) {
+    ['Soprano', 'Alto', 'Tenor', 'Bass'].forEach((n, i) => { tracks[i].name = n; });
+  }
   let endBeat = 0;
   for (const t of tracks) {
     t.lines = splitLines(t.notes);

@@ -26,6 +26,17 @@ export class PdfView {
   }
 
   async open(blob) {
+    if ((blob.type || '').startsWith('image/')) {
+      this.imgUrl = URL.createObjectURL(blob);
+      this.el.querySelector('.pdf-info').textContent = 'photo';
+      this.pagesEl.innerHTML = '';
+      this.img = document.createElement('img');
+      this.img.className = 'pdf-img';
+      this.img.src = this.imgUrl;
+      this.pagesEl.appendChild(this.img);
+      this.layout();
+      return;
+    }
     try {
       const pdfjs = await loadLib();
       this.doc = await pdfjs.getDocument({ data: new Uint8Array(await blob.arrayBuffer()) }).promise;
@@ -57,6 +68,7 @@ export class PdfView {
 
   layout() {
     this.lastW = this.el.clientWidth;
+    if (this.img) { this.img.style.width = (this.zoom * 100) + '%'; return; }
     const avail = Math.max(200, this.pagesEl.clientWidth - 20);
     for (const p of this.pages) {
       const cssW = avail * this.zoom;
@@ -93,5 +105,6 @@ export class PdfView {
     this.ro.disconnect();
     this.io?.disconnect();
     this.doc?.destroy();
+    if (this.imgUrl) URL.revokeObjectURL(this.imgUrl);
   }
 }

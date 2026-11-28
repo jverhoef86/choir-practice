@@ -7,7 +7,7 @@ Open **https://jverhoef86.github.io/choir-practice/** on a PC or an Android phon
 
 - **Install it as an app:** in Chrome/Edge on a PC, click the install icon in the address bar (or menu → *Install Choir Practice*). On Android, use Chrome's menu → *Add to Home screen* / *Install app*.
 - After the first visit it also works offline (the PDF viewer needs one online visit to download).
-- Your songs are stored on each device separately (in the browser), and nothing is uploaded.
+- Your songs are stored on each device separately (in the browser). Nothing is uploaded, except a sheet-music file you choose to scan.
 - On a phone, turn it sideways while singing. If an Android phone has several microphones attached (USB interface or USB mics), each singer can pick one, or the left/right input of a stereo interface.
 
 ## Run it locally (for development)
@@ -23,8 +23,20 @@ The offline cache is switched off on localhost. When you publish changes, bump `
 - **Rehearsal tools**: tempo 40–130% (live), loop a measure range, one measure of count-in, a mixer per voice ("only my part" / "without my part"), the other voices drawn faintly, and the PDF next to the notes.
 - **Results**: score, level, % of the notes on pitch, and the weakest measures with a button to loop them. High scores are kept per song.
 
-## PDF only?
-A PDF is just an image of the score, so it has to be converted once: MuseScore Studio (*File → Import PDF*, then export MusicXML), or Audiveris (offline). CPDL often has MusicXML/MIDI files already.
+## PDF or photo only? Scan it
+Add a song with just a PDF or a photo of the sheet music and press **Scan the sheet music for notes**.
+The file is sent to the scan server in [`scan-server/`](scan-server) (Audiveris on Google Cloud Run), which reads the
+notes, rhythms and lyrics and sends back a MusicXML file. It takes about 1–5 minutes, plus a minute or two to wake the
+server up. Scanning is never perfect: compare the result with the sheet music. You can download the notes file, fix it
+in MuseScore and add it back.
+
+**Costs:** the server is set up to stay inside Google Cloud's free tier. It stops accepting scans when this month's
+scan time reaches 600 minutes (about 40% of the free tier), runs at most one small instance that sleeps when unused,
+and a budget alert emails at the first cent of real cost. Before every scan the app shows how much free scan time is
+used this month. See [`scan-server/README.md`](scan-server/README.md).
+
+You can also convert files yourself: MuseScore Studio (*File → Import PDF*, then export MusicXML), or Audiveris
+(offline). CPDL often has MusicXML/MIDI files already.
 
 ## Limitations
 Repeats/voltas aren't expanded. A recording is synced with one offset and a constant tempo (set the BPM override to match it), so it won't follow rubato.

@@ -193,3 +193,15 @@ label.tempo { flex-direction: row; align-items: center; gap: 8px; color: var(--m
 @media (orientation: portrait) and (max-width: 600px) {
   .sing .stage::after { content: "Tip: turn your phone sideways for more room"; position: absolute; left: 50%; bottom: 8px; transform: translateX(-50%); font-size: 12px; color: var(--muted); background: rgba(0,0,0,.5); padding: 4px 10px; border-radius: 99px; white-space: nowrap; pointer-events: none; }
 }
+
+/* scanning */
+.scan-alert { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.scan-box { background: var(--panel); border: 1px solid var(--line); border-radius: 20px; padding: 26px; width: min(460px, 92vw); text-align: center; }
+.scan-box h2 { color: var(--text); text-transform: none; letter-spacing: 0; font-size: 20px; }
+.scan-bar { height: 6px; border-radius: 3px; background: rgba(255,255,255,.1); overflow: hidden; margin: 16px 0; }
+.scan-bar i { display: block; height: 100%; width: 35%; border-radius: 3px; background: linear-gradient(90deg, var(--accent), var(--accent2)); animation: scanmove 1.4s ease-in-out infinite; }
+.scan-bar.idle i { animation: none; width: 100%; opacity: .35; }
+.scan-bar.stopped i { animation: none; width: 100%; background: var(--danger); }
+@keyframes scanmove { 0% { transform: translateX(-100%); } 100% { transform: translateX(290%); } }
+.scan-status { font-weight: 600; margin: 4px 0; }
+.pdf-img { display: block; margin: 0 auto; max-width: none; background: #fff; }

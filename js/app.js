@@ -4,6 +4,7 @@ import { AudioEngine } from './audio.js';
 import { Session, DIFFICULTIES } from './game.js';
 import { PitchDetector, freqToMidi } from './pitch.js';
 import { PdfView } from './pdfview.js';
+import { SCAN_SERVER } from './config.js';
 
 const IS_MOBILE = /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) || matchMedia('(pointer: coarse)').matches;
 const NARROW = () => window.innerWidth < 900;
@@ -94,7 +95,7 @@ async function showLibrary() {
         <form id="add-form">
           <label>Title<input name="title" placeholder="Taken from the file if left empty"></label>
           <label class="file"><span>🎼 Notes <small>MusicXML (.musicxml / .xml / .mxl) or MIDI</small></span><input type="file" name="score" accept=".musicxml,.xml,.mxl,.mid,.midi,.kar"></label>
-          <label class="file"><span>📄 Sheet music <small>PDF, shown next to the notes while singing</small></span><input type="file" name="pdf" accept="application/pdf,.pdf"></label>
+          <label class="file"><span>📄 Sheet music <small>PDF or photo. Without a notes file, the notes are scanned from it</small></span><input type="file" name="pdf" accept="application/pdf,.pdf,image/*"></label>
           <label class="file"><span>🎧 Recording <small>optional — mp3, wav, m4a, ogg…</small></span><input type="file" name="audio" accept="audio/*"></label>
           <button class="primary" type="submit">Add song</button>
         </form>
@@ -156,7 +157,8 @@ async function addSong(form) {
     highscores: [],
   };
   await store.putSong(rec);
-  openSong(rec.id);
+  await openSong(rec.id);
+  if (!sf && pf) startScan();
 }
 
 async function addDemo() {
@@ -271,7 +273,9 @@ function renderSetup(err = '') {
       <button class="primary big" data-act="start" ${song ? '' : 'disabled'}>▶ Sing</button>
     </div>
     ${err ? `<div class="alert">Could not read the notes file: ${esc(err)}</div>` : ''}
-    ${!f.score ? '<div class="alert">This song has no notes file yet. Add a MusicXML or MIDI file under <b>Files</b> to be able to sing it.</div>' : ''}
+    ${!f.score ? (f.pdf
+      ? '<div class="alert scan-alert"><span>This song has no notes yet.</span><button class="primary" data-act="scan">🔍 Scan the sheet music for notes</button></div>'
+      : '<div class="alert">This song has no notes file yet. Add a MusicXML or MIDI file (or a PDF to scan) under <b>Files</b> to be able to sing it.</div>') : ''}
     <div class="setup-grid">
       <section class="card singers">
         <h2>Singers</h2>
@@ -322,7 +326,8 @@ function renderSetup(err = '') {
       <section class="card">
         <h2>Files</h2>
         ${fileRow('score', '🎼 Notes', '.musicxml,.xml,.mxl,.mid,.midi,.kar')}
-        ${fileRow('pdf', '📄 Sheet music', 'application/pdf,.pdf')}
+        ${fileRow('pdf', '📄 Sheet music', 'application/pdf,.pdf,image/*')}
+        ${f.pdf ? `<div class="row"><button class="ghost small" data-act="scan">🔍 ${f.score ? 'Scan the sheet music again' : 'Scan the sheet music for notes'}</button>${f.score ? '<button class="ghost small" data-act="download-score">⬇ Download notes file</button>' : ''}</div>` : ''}
         ${fileRow('audio', '🎧 Recording', 'audio/*')}
         <label>Song title<input value="${esc(rec.title)}" data-title></label>
       </section>
@@ -503,6 +508,16 @@ const actions = {
     const rec = await store.getSong(b.dataset.id);
     if (rec && confirm(`Delete “${rec.title}” and its files from this browser?`)) { await store.deleteSong(rec.id); showLibrary(); }
   },
+  scan: () => startScan(),
+  'scan-cancel': b => { if (scanJob) scanJob.cancelled = true; b.closest('.overlay').remove(); },
+  'download-score': () => {
+    const f = state.rec.files.score;
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(f.blob);
+    a.download = f.name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  },
   'view-pdf': () => {
     const ov = document.createElement('div');
     ov.className = 'overlay pdf-overlay';
@@ -653,6 +668,129 @@ document.addEventListener('keydown', e => {
   else if (e.key === 'Escape') actions.stop();
   else if (e.key === 'r' || e.key === 'R') actions.restart();
 });
+
+// ---------------------------------------------------------------- scanning sheet music (Audiveris server)
+let scanJob = null;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const STEP_TEXT = {
+  LOAD: 'loading the page', BINARY: 'finding the staves', SCALE: 'finding the staves', GRID: 'finding the staves',
+  HEADERS: 'reading clefs and keys', STEM_SEEDS: 'finding the notes', BEAMS: 'finding the notes', LEDGERS: 'finding the notes',
+  HEADS: 'finding the notes', STEMS: 'finding the notes', REDUCTION: 'finding the notes', CUE_BEAMS: 'finding the notes',
+  TEXTS: 'reading the lyrics', MEASURES: 'working out the measures', CHORDS: 'working out the rhythm', CURVES: 'working out the rhythm',
+  SYMBOLS: 'working out the rhythm', LINKS: 'working out the rhythm', RHYTHMS: 'working out the rhythm', PAGE: 'finishing the page',
+};
+const mmss = s => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+
+async function startScan() {
+  const rec = state.rec;
+  const src = rec?.files.pdf;
+  if (!src) return;
+  if (rec.files.score && !confirm('Replace the current notes with a new scan of the sheet music?')) return;
+  if (scanJob) scanJob.cancelled = true;
+  const job = (scanJob = { cancelled: false });
+  const ov = document.createElement('div');
+  ov.className = 'overlay';
+  ov.innerHTML = `<div class="scan-box">
+    <h2>🔍 Scanning the sheet music</h2>
+    <div class="scan-bar"><i></i></div>
+    <p class="scan-status">Connecting to the scan server…</p>
+    <p class="hint scan-detail"></p>
+    <div class="row center"><button class="ghost" data-act="scan-cancel">Cancel</button></div>
+  </div>`;
+  app.appendChild(ov);
+  const set = (s, d = '') => { ov.querySelector('.scan-status').textContent = s; ov.querySelector('.scan-detail').textContent = d; };
+  const fail = msg => {
+    set('Scanning did not work', msg);
+    ov.querySelector('.scan-bar').classList.add('stopped');
+    ov.querySelector('[data-act="scan-cancel"]').textContent = 'Close';
+  };
+  try {
+    const t0 = Date.now();
+    let info = null;
+    for (;;) {
+      if (job.cancelled) return;
+      try {
+        const r = await fetch(SCAN_SERVER + '/', { cache: 'no-store' });
+        info = r.ok ? await r.json().catch(() => null) : null;
+        if (info?.ok) break;
+      } catch { /* still starting */ }
+      if (Date.now() - t0 > 8 * 60e3) throw new Error('The scan server did not answer. Please try again in a few minutes.');
+      set('Waking up the scan server…', `It goes to sleep when nobody uses it; waking up can take a few minutes. (${mmss(Math.round((Date.now() - t0) / 1000))})`);
+      await sleep(5000);
+    }
+    if (job.cancelled) return;
+    // Cost guard: show this month's free scan time and ask before starting.
+    const u = info.usage || {};
+    if (!u.ok) throw new Error('Scanning is paused because the server could not check its monthly usage (this protects you against costs).');
+    const left = u.cap_min - u.used_min;
+    if (left < 20) throw new Error(`This month's free scan time is used up (${u.used_min} of ${u.cap_min} minutes). Scanning is paused until next month, so no costs are made.`);
+    ov.querySelector('.scan-bar').classList.add('idle');
+    set('Ready to scan', `Free scan time this month: ${u.used_min} of ${u.cap_min} minutes used. A scan takes about 1–5 minutes. It runs on your Google Cloud free tier, and the server stops scanning before the free limit is reached, so this costs nothing.`);
+    const go = await new Promise(res => {
+      const row = ov.querySelector('.row');
+      const b = document.createElement('button');
+      b.className = 'primary';
+      b.textContent = 'Start scan';
+      b.onclick = () => { b.remove(); res(true); };
+      row.prepend(b);
+      const iv = setInterval(() => { if (job.cancelled) { clearInterval(iv); res(false); } }, 300);
+    });
+    if (!go || job.cancelled) return;
+    ov.querySelector('.scan-bar').classList.remove('idle');
+    set('Uploading the sheet music…');
+    const fd = new FormData();
+    const ext = (src.name.match(/\.[a-z0-9]+$/i) || ['.pdf'])[0].toLowerCase();
+    fd.append('file', src.blob, 'score' + ext);
+    const up = await fetch(SCAN_SERVER + '/scan', { method: 'POST', body: fd });
+    if (!up.ok) throw new Error((await up.json().catch(() => ({}))).detail || `Upload failed (${up.status}).`);
+    const { job: id } = await up.json();
+    // Keep one request open while the scan runs: Cloud Run only gives the server CPU during requests.
+    const hold = () => { if (!job.cancelled && !job.done) fetch(`${SCAN_SERVER}/jobs/${id}/wait`, { cache: 'no-store' }).then(r => r.json()).then(r => { if (r.status === 'timeout') hold(); }).catch(() => setTimeout(hold, 3000)); };
+    hold();
+    let misses = 0;
+    for (;;) {
+      await sleep(2000);
+      if (job.cancelled) return;
+      let s;
+      try {
+        const r = await fetch(`${SCAN_SERVER}/jobs/${id}`, { cache: 'no-store' });
+        if (r.status === 404) throw new Error('The scan server restarted during the scan. Please try again.');
+        s = await r.json();
+        misses = 0;
+      } catch (e) {
+        if (/restarted/.test(e.message) || ++misses > 15) throw e;
+        continue;
+      }
+      if (s.status === 'queued') set('Waiting in line…', s.ahead ? `${s.ahead} other scan(s) first.` : '');
+      else if (s.status === 'running') set(`Reading the notes… ${mmss(s.elapsed)}`, [s.sheet ? `Page ${s.sheet}` : '', STEP_TEXT[s.step] || ''].filter(Boolean).join(': ') + ' · A few pages usually take 1–4 minutes.');
+      else if (s.status === 'error') throw new Error(s.error || 'Scanning failed.');
+      else if (s.status === 'done') {
+        job.done = true;
+        set('Done! Loading the notes…');
+        const res = await fetch(`${SCAN_SERVER}/jobs/${id}/result`);
+        if (!res.ok) throw new Error('Could not download the result.');
+        const name = src.name.replace(/\.[^.]+$/, '') + ' (scanned).musicxml';
+        const file = new File([await res.blob()], name, { type: 'application/vnd.recordare.musicxml+xml' });
+        const song = await readScore(file);
+        const fresh = await store.getSong(rec.id);
+        fresh.files.score = fileRec(file);
+        fresh.trackNames = song.tracks.map(t => t.name);
+        fresh.settings = null;
+        await store.putSong(fresh);
+        if (job.cancelled) return;
+        ov.remove();
+        if (state.rec?.id === rec.id && state.screen === 'setup') await openSong(rec.id);
+        toast(`Found ${song.tracks.length} voice(s) and ${song.measures.length} measures. Scanning is never perfect: compare with the sheet music. The tempo isn't read from the page: set it under Practice → Timing & sync if needed.`, 10000);
+        return;
+      }
+    }
+  } catch (e) {
+    if (!job.cancelled) fail(e.message);
+  } finally {
+    job.done = true;
+    if (scanJob === job) scanJob = null;
+  }
+}
 
 if ('serviceWorker' in navigator && !['localhost', '127.0.0.1'].includes(location.hostname)) {
   navigator.serviceWorker.register('sw.js').catch(() => {});
