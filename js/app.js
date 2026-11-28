@@ -4,7 +4,7 @@ import { AudioEngine } from './audio.js';
 import { Session, DIFFICULTIES } from './game.js';
 import { PitchDetector, freqToMidi } from './pitch.js';
 import { PdfView } from './pdfview.js';
-import { SCAN_SERVER } from './config.js';
+import { SCAN_SERVER, APP_VERSION } from './config.js';
 
 const IS_MOBILE = /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) || matchMedia('(pointer: coarse)').matches;
 const NARROW = () => window.innerWidth < 900;
@@ -87,7 +87,7 @@ async function showLibrary() {
   <div class="screen library">
     <header class="hero">
       <div class="logo">♫</div>
-      <div><h1>Choir Practice</h1><p>Pick your voice part, sing along, and see how well you hit the notes.</p></div>
+      <div><h1>Choir Practice <span class="version">version ${APP_VERSION}</span></h1><p>Pick your voice part, sing along, and see how well you hit the notes.</p></div>
     </header>
     <div class="lib-grid">
       <section class="card add">
