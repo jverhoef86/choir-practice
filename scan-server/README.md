@@ -22,7 +22,8 @@ Lyrics are read with OCR in English, Dutch, German, French, Latin, Italian and S
   25-minute limit per scan, max 3 scans waiting. Title/text pages are skipped (a first pass finds the pages with staves).
 - **Region us-central1**, where Cloud Storage also has a free tier.
 - **Budget alert** on the billing account: email at €0.01, €0.50 and €1.00.
-- Each redeploy stores a new container image in Artifact Registry (0.5 GB free). Delete old images after redeploying.
+- Each redeploy stores a new container image in Artifact Registry (0.5 GB free). A cleanup policy on the
+  `cloud-run-source-deploy` repository keeps the newest 2 images and deletes older ones after a day.
 
 ## Deploy
 ```
