@@ -794,6 +794,14 @@ async function startScan() {
 
 if ('serviceWorker' in navigator && !['localhost', '127.0.0.1'].includes(location.hostname)) {
   navigator.serviceWorker.register('sw.js').catch(() => {});
+  // A new version was installed: reload once so it is used right away (but never in the middle of singing).
+  const hadController = !!navigator.serviceWorker.controller;
+  let reloading = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController || reloading) return;
+    const reload = () => { if (state.screen === 'sing' || scanJob) return setTimeout(reload, 5000); reloading = true; location.reload(); };
+    reload();
+  });
 }
 
 showLibrary();
