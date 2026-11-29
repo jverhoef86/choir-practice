@@ -6,7 +6,7 @@
 import { unzip } from './zip.js';
 
 // Raise when the reader changes how existing files are read (the app then refreshes saved voice lists).
-export const READER_VERSION = 6;
+export const READER_VERSION = 7;
 
 const STEP = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
 const NAMES = ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B'];
@@ -361,6 +361,28 @@ function splitClosedStaff(vs) {
   return [upper, lower];
 }
 
+// Choir scores often print the words once for several voices (e.g. only under the Soprano/Alto staff).
+// A voice with few words borrows them from a voice that starts a note at the same moment.
+// Also tidies OCR noise around words ("**Ding", "Ding '").
+function shareLyrics(tracks) {
+  for (const t of tracks) for (const n of t.notes) {
+    if (n.lyric) n.lyric = n.lyric.replace(/^[^\p{L}\d(]+/u, '').replace(/\s+['`´"*]+(?=-?$)/u, '').trim();
+  }
+  const isAccomp = t => /piano|pfte|keyboard|klavier|organ|orgel|accomp|guitar/i.test(t.name);
+  const sources = tracks.filter(t => !isAccomp(t) && t.notes.filter(n => n.lyric).length >= t.notes.length * 0.5);
+  for (const t of tracks) {
+    if (isAccomp(t) || t.notes.filter(n => n.lyric).length >= t.notes.length * 0.6) continue;
+    const others = sources.filter(o => o !== t);
+    if (!others.length) continue;
+    const at = new Map();
+    for (const o of others) for (const n of o.notes) {
+      const k = Math.round(n.start * 1000);
+      if (n.lyric && !at.has(k)) at.set(k, n.lyric);
+    }
+    for (const n of t.notes) if (!n.lyric) n.lyric = at.get(Math.round(n.start * 1000)) || '';
+  }
+}
+
 // Every part keeps its own clock, so one misread rhythm (common in scans) would push that voice out of
 // step with the others for the rest of the song. Put all parts on one bar grid: each measure gets the
 // length most parts agree on (or the time signature's), and notes keep their place inside the measure.
@@ -538,6 +560,7 @@ function buildSong({ title, tracks, measures, tempos, timeSigs }) {
   tracks.forEach(t => { seen[t.name] = (seen[t.name] || 0) + 1; });
   const nth = {};
   tracks.forEach(t => { if (seen[t.name] > 1) { nth[t.name] = (nth[t.name] || 0) + 1; t.name = `${t.name} ${nth[t.name]}`; } });
+  shareLyrics(tracks);
   let endBeat = 0;
   for (const t of tracks) {
     t.lines = splitLines(t.notes);
