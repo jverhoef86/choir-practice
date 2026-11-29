@@ -6,7 +6,7 @@
 import { unzip } from './zip.js';
 
 // Raise when the reader changes how existing files are read (the app then refreshes saved voice lists).
-export const READER_VERSION = 7;
+export const READER_VERSION = 8;
 
 const STEP = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
 const NAMES = ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B'];
@@ -555,6 +555,9 @@ function buildSong({ title, tracks, measures, tempos, timeSigs }) {
   if (voices.length === 4 && (voices.every(t => isGenericName(base(t))) || new Set(voices.map(base)).size === 1)) {
     ['Soprano', 'Alto', 'Tenor', 'Bass'].forEach((n, i) => { voices[i].name = n; });
   }
+  // Several voices without a real name (or with a misread one such as "Voice %"): number them in order
+  const unnamed = tracks.filter(t => isGenericName(base(t)) && !/piano|keyboard|klavier|accomp/i.test(t.name));
+  if (unnamed.length > 1) unnamed.forEach((t, i) => { t.name = `Voice ${i + 1}`; });
   // Same name twice (e.g. two staves of Soprano+Alto): number them
   const seen = {};
   tracks.forEach(t => { seen[t.name] = (seen[t.name] || 0) + 1; });
