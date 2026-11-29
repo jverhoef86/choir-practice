@@ -6,7 +6,7 @@
 import { unzip } from './zip.js';
 
 // Raise when the reader changes how existing files are read (the app then refreshes saved voice lists).
-export const READER_VERSION = 3;
+export const READER_VERSION = 5;
 
 const STEP = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
 const NAMES = ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B'];
@@ -128,6 +128,7 @@ export function parseMusicXML(xml) {
     const voices = new Map();
     const openTies = {};
     let mIndex = 0, src = null, barLen = 4;
+    const clefSigns = {}, rests = {}; // per staff: first clef (G/F/C); per voice: where it rests
     const starts = (partStarts[partIndex] = []); // where each measure starts in this part's own timeline
 
     for (const { el: measure, state, src: from } of part.measures) {
@@ -151,6 +152,8 @@ export function parseMusicXML(xml) {
             for (const clef of children(el, 'clef')) {
               const oc = child(clef, 'clef-octave-change');
               if (oc && (clef.getAttribute('number') || '1') === '1') clefOctave = parseInt(text(oc)) || 0;
+              const st = clef.getAttribute('number') || '1';
+              clefSigns[st] = clefSigns[st] || text(child(clef, 'sign'));
             }
             const time = child(el, 'time');
             if (time && partIndex === 0) {
@@ -189,12 +192,12 @@ export function parseMusicXML(xml) {
             const dur = (parseFloat(text(child(el, 'duration'))) || 0) / divisions;
             if (!isChord) { lastStart = pos; pos += dur; maxPos = Math.max(maxPos, pos); }
             const start = lastStart;
-            if (child(el, 'rest')) break;
-            const pitch = child(el, 'pitch');
-            if (!pitch) break;
             const voice = text(child(el, 'voice')) || '1';
             const staff = text(child(el, 'staff')) || '1';
             const key = staff.padStart(2, '0') + '|' + voice.padStart(2, '0');
+            if (child(el, 'rest')) { if (!isChord) (rests[key] = rests[key] || []).push({ start, end: start + dur }); break; }
+            const pitch = child(el, 'pitch');
+            if (!pitch) break;
             let midi = (parseInt(text(child(pitch, 'octave'))) + 1) * 12 + STEP[text(child(pitch, 'step'))] + (parseFloat(text(child(pitch, 'alter'))) || 0);
             if (hasTranspose) midi += transpose;
             midi = Math.round(midi);
@@ -214,9 +217,18 @@ export function parseMusicXML(xml) {
             const v = voices.get(key);
             v.clefOctave = clefOctave;
             const list = v.notes;
-            if (isChord) { // divisi / chord: keep the highest note
+            if (isChord) { // chord: the highest note is the voice; the others are kept for closed scores (S+A on one staff)
               const prev = list[list.length - 1];
-              if (prev && Math.abs(prev.start - start) < 1e-6 && midi > prev.midi) prev.midi = midi;
+              if (prev && Math.abs(prev.start - start) < 1e-6) {
+                (prev.chord = prev.chord || [{ midi: prev.midi, end: prev.end, tie: !!openTies[key] && openTies[key] === prev }]).push({ midi, end: start + dur, tie: tieStart });
+                if (midi > prev.midi) prev.midi = midi;
+              } else if (prev && tieStop) { // tied chord note: lengthen the note it continues
+                const held = (prev.chord || []).find(c => c.midi === midi && c.tie);
+                if (held) { held.end = start + dur; held.tie = tieStart; }
+                else list.push({ start, end: start + dur, midi, lyric, lowOnly: true });
+              } else if (prev) { // the top note is held (tied) while a lower note moves
+                list.push({ start, end: start + dur, midi, lyric, lowOnly: true });
+              }
               break;
             }
             const open = openTies[key];
@@ -239,6 +251,28 @@ export function parseMusicXML(xml) {
     starts.push(pos);
 
     let keys = [...voices.keys()].filter(k => voices.get(k).notes.length).sort();
+    // Closed score: two voices share a staff (Soprano+Alto, Tenor+Bass), as chords or with stems up/down.
+    const pairs = [];
+    if (!/piano|pfte|keyboard|klavier|organ|orgel|accomp|guitar/i.test(pname)) {
+      for (const st of new Set(keys.map(k => k.split('|')[0]))) {
+        const own = keys.filter(k => k.startsWith(st + '|'));
+        const notes = own.flatMap(k => voices.get(k).notes);
+        const chords = notes.filter(n => n.chord).length;
+        const counts = own.map(k => voices.get(k).notes.length).sort((a, b) => b - a);
+        const second = notes.length - counts[0];
+        const closed = notes.length >= 8 && (chords >= notes.length * (part.scanned ? 0.1 : 0.15) || (own.length > 1 && second >= notes.length * 0.15 && chords > 0));
+        if (!closed) continue;
+        const [upper, lower] = splitClosedStaff(own.map(k => ({ notes: voices.get(k).notes, rests: rests[k] || [] })));
+        pairs.push({ staff: st, upper, lower, clef: clefSigns[st] || clefSigns['1'] || 'G' });
+        own.forEach(k => voices.delete(k));
+      }
+      keys = [...voices.keys()].filter(k => voices.get(k).notes.length).sort();
+    }
+    for (const pr of pairs) {
+      const named = closedNames(pname, pr.clef);
+      tracks.push({ name: named[0], notes: monophonize(pr.upper), part: partIndex });
+      tracks.push({ name: named[1], notes: monophonize(pr.lower), part: partIndex });
+    }
     if (part.scanned) {
       // Scans invent extra "voices" for a few stray notes: fold small ones into the staff's main voice.
       for (const st of new Set(keys.map(k => k.split('|')[0]))) {
@@ -265,7 +299,7 @@ export function parseMusicXML(xml) {
         else if (keys.length === 2 && staves.size === 2) name = `${pname} – ${i === 0 ? 'right hand' : 'left hand'}`;
         else name = `${pname} – ${staves.size > 1 ? `staff ${+v.staff}, ` : ''}voice ${+v.voice}`;
       }
-      let notes = monophonize(v.notes);
+      let notes = monophonize(v.notes.filter(n => !n.lowOnly));
       // Some exporters write tenor parts at written pitch with only an octave clef: fix if it looks too high.
       if (v.clefOctave && /ten|^t\b/i.test(name)) {
         const med = median(notes.map(n => n.midi));
@@ -277,6 +311,54 @@ export function parseMusicXML(xml) {
   }
   alignToBarGrid(partStarts, nominal, tracks, measures, tempos, timeSigs);
   return buildSong({ title, tracks, measures, tempos, timeSigs });
+}
+
+// Names for the two voices of a shared staff: from the part name ("Soprano Alto", "Men"), else by clef.
+function closedNames(pname, clef) {
+  const n = pname.toLowerCase();
+  if (/sop/.test(n) && /alt/.test(n)) return ['Soprano', 'Alto'];
+  if (/ten/.test(n) && /bas/.test(n)) return ['Tenor', 'Bass'];
+  if (/bar/.test(n) && /bas/.test(n)) return ['Baritone', 'Bass'];
+  if (/wom|ladies|dames|frauen/.test(n)) return ['Soprano', 'Alto'];
+  if (/men|heren|männer/.test(n)) return ['Tenor', 'Bass'];
+  return clef === 'F' ? ['Tenor', 'Bass'] : ['Soprano', 'Alto'];
+}
+
+// Split a staff that carries two voices into an upper and a lower line. At every moment the highest
+// note goes up and the lowest down; a single note is sung by both (unison), unless the other line is
+// still holding a note or has a rest there.
+function splitClosedStaff(vs) {
+  const ev = [];
+  vs.forEach((v, vi) => v.notes.forEach(n => ev.push({ n, vi })));
+  ev.sort((a, b) => a.n.start - b.n.start);
+  const restsAt = (vi, t) => vs.some((v, j) => j !== vi && v.rests.some(r => r.start <= t + 1e-6 && r.end > t + 1e-6));
+  const upper = [], lower = [];
+  const add = (list, start, p, lyric) => {
+    const last = list[list.length - 1];
+    if (last && last.tie && last.midi === p.midi && Math.abs(last.end - start) < 1e-3) { last.end = p.end; last.tie = p.tie; return; }
+    list.push({ start, end: p.end, midi: p.midi, lyric, tie: p.tie });
+  };
+  for (let i = 0; i < ev.length;) {
+    const t = ev[i].n.start;
+    const group = [];
+    while (i < ev.length && Math.abs(ev[i].n.start - t) < 1e-6) group.push(ev[i++]);
+    const pitches = group.flatMap(({ n, vi }) => (n.chord || [{ midi: n.midi, end: n.end, tie: false }])
+      .map(p => ({ ...p, end: p.midi === n.midi ? Math.max(p.end, n.end) : p.end, vi })));
+    pitches.sort((a, b) => b.midi - a.midi);
+    const lyric = group.map(g => g.n.lyric).find(Boolean) || '';
+    const hi = pitches[0], lo = pitches[pitches.length - 1];
+    if (hi.midi !== lo.midi) { add(upper, t, hi, lyric); add(lower, t, lo, lyric); continue; }
+    const upBusy = upper.length && upper[upper.length - 1].end > t + 1e-3;
+    const loBusy = lower.length && lower[lower.length - 1].end > t + 1e-3;
+    const otherRests = restsAt(hi.vi, t);
+    const isTopVoice = hi.vi === 0;
+    if (upBusy && !loBusy) add(lower, t, hi, lyric);
+    else if (loBusy && !upBusy) add(upper, t, hi, lyric);
+    else if (otherRests) add(isTopVoice ? upper : lower, t, hi, lyric);
+    else { add(upper, t, hi, lyric); add(lower, t, hi, lyric); }
+  }
+  for (const n of [...upper, ...lower]) delete n.tie;
+  return [upper, lower];
 }
 
 // Every part keeps its own clock, so one misread rhythm (common in scans) would push that voice out of
@@ -439,6 +521,11 @@ function buildSong({ title, tracks, measures, tempos, timeSigs }) {
   if (voices.length === 4 && (voices.every(t => isGenericName(base(t))) || new Set(voices.map(base)).size === 1)) {
     ['Soprano', 'Alto', 'Tenor', 'Bass'].forEach((n, i) => { voices[i].name = n; });
   }
+  // Same name twice (e.g. two staves of Soprano+Alto): number them
+  const seen = {};
+  tracks.forEach(t => { seen[t.name] = (seen[t.name] || 0) + 1; });
+  const nth = {};
+  tracks.forEach(t => { if (seen[t.name] > 1) { nth[t.name] = (nth[t.name] || 0) + 1; t.name = `${t.name} ${nth[t.name]}`; } });
   let endBeat = 0;
   for (const t of tracks) {
     t.lines = splitLines(t.notes);
