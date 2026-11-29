@@ -181,6 +181,57 @@ def run_audiveris(job, args, deadline, phase):
     return seen, failed
 
 
+def big_slanted_text(page):
+    """Large or diagonal text, which is what watermarks look like (notes and lyrics are small and level)."""
+    found = []
+    for b in page.get_text("dict")["blocks"]:
+        for line in b.get("lines", []):
+            dy = abs(line["dir"][1])
+            for sp in line["spans"]:
+                if sp["text"].strip() and (sp["size"] >= 36 or (dy > 0.2 and sp["size"] >= 20)):
+                    found.append(sp["text"].strip())
+    return found
+
+
+def strip_watermarks(job):
+    """Publishers' preview PDFs print e.g. "For Preview Only" diagonally across the notes, which ruins
+    recognition. When it is a separate layer (form XObject) or an annotation, remove it."""
+    if not job["input"].lower().endswith(".pdf"):
+        return
+    try:
+        import pymupdf
+        doc = pymupdf.open(job["input"])
+        removed = set()
+        for page in doc:
+            if not big_slanted_text(page):
+                continue
+            for xref, *_ in page.get_xobjects():
+                if xref in removed:
+                    continue
+                before = (len(page.get_drawings()), len(page.get_images()), len(page.get_text()))
+                keep = doc.xref_stream(xref)
+                doc.update_stream(xref, b"")
+                after = (len(page.get_drawings()), len(page.get_images()), len(page.get_text()))
+                # Only the watermark may go: the staves, notes and lyrics must all still be there.
+                if big_slanted_text(page) or after[0] < before[0] * 0.95 or after[1] < before[1] or after[2] < before[2] - 100:
+                    doc.update_stream(xref, keep)  # that wasn't it
+                else:
+                    removed.add(xref)
+                    break
+            for annot in list(page.annots() or []):
+                if annot.type[1] in ("Watermark", "Stamp"):
+                    page.delete_annot(annot)
+                    removed.add(f"annot{page.number}")
+        if removed:
+            clean = os.path.join(job["dir"], "clean.pdf")
+            doc.save(clean)
+            job["input"] = clean
+            job["log"].append(f"Removed {len(removed)} watermark layer(s) before recognition")
+        doc.close()
+    except Exception as e:  # noqa: BLE001 - recognition still works on the original
+        job["log"].append(f"Watermark check skipped: {e}")
+
+
 def run_job(job):
     """Two passes: find pages that have staves (fast), then transcribe only those.
     In batch mode Audiveris exports nothing when any page fails (e.g. a title page)."""
@@ -189,6 +240,7 @@ def run_job(job):
     deadline = job["started"] + TIMEOUT
     d = job["dir"]
     try:
+        strip_watermarks(job)
         seen, failed = run_audiveris(job, ["-step", "GRID", "-output", os.path.join(d, "check"), "--", job["input"]], deadline, "checking")
         good = sorted(seen - failed)
         if not good:

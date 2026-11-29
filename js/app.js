@@ -1,4 +1,4 @@
-import { parseScoreFile, midiName } from './parsers.js';
+import { parseScoreFile, midiName, READER_VERSION } from './parsers.js';
 import * as store from './storage.js';
 import { AudioEngine } from './audio.js';
 import { Session, DIFFICULTIES } from './game.js';
@@ -116,6 +116,25 @@ async function showLibrary() {
       </section>
     </div>
   </div>`;
+  refreshVoiceLists(songs);
+}
+
+// Re-read notes files with this app version's reader, so improvements also reach songs added earlier.
+async function refreshVoiceLists(songs) {
+  let changed = false;
+  for (const rec of songs) {
+    if (!rec.files?.score || rec.readBy === READER_VERSION) continue;
+    try {
+      const song = await parseScoreFile(rec.files.score.name, await rec.files.score.blob.arrayBuffer());
+      const names = song.tracks.map(t => t.name);
+      const fresh = await store.getSong(rec.id); // re-read: a scan may have changed it meanwhile
+      if (!fresh?.files?.score) continue; // (opening a song re-checks its voices anyway)
+      if (JSON.stringify(names) !== JSON.stringify(fresh.trackNames || [])) { fresh.trackNames = names; fresh.settings = null; changed = true; }
+      fresh.readBy = READER_VERSION;
+      await store.putSong(fresh);
+    } catch { /* shown when the song is opened */ }
+  }
+  if (changed && state.screen === 'library') showLibrary();
 }
 
 function songCard(r) {
@@ -204,6 +223,14 @@ async function openSong(id, err = '') {
   if (rec.files.score) {
     try { song = await parseScoreFile(rec.files.score.name, await rec.files.score.blob.arrayBuffer()); }
     catch (e) { err = e.message; }
+  }
+  // A newer app version can read the same notes file differently (e.g. stitched scan fragments):
+  // refresh the voice list, and drop settings that point at the old voices.
+  const names = song ? song.tracks.map(t => t.name) : null;
+  if (names && JSON.stringify(names) !== JSON.stringify(rec.trackNames || [])) {
+    rec.trackNames = names;
+    rec.settings = null;
+    await store.putSong(rec);
   }
   state.screen = 'setup';
   state.rec = rec;

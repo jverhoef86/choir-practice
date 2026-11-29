@@ -21,7 +21,7 @@ RUN mkdir -p /opt/tessdata \
       wget -q -O /opt/tessdata/$l.traineddata "https://github.com/tesseract-ocr/tessdata/raw/${TESSDATA_VERSION}/$l.traineddata"; \
     done
 
-RUN python3 -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir fastapi==0.115.6 uvicorn==0.34.0 python-multipart==0.0.20
+RUN python3 -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir fastapi==0.115.6 uvicorn==0.34.0 python-multipart==0.0.20 pymupdf==2.2
 
 # Hugging Face runs the container as uid 1000 (the "ubuntu" user in this image)
 USER ubuntu

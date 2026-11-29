@@ -5,6 +5,9 @@
 // All positions are in quarter-note beats; makeClock() converts them to seconds.
 import { unzip } from './zip.js';
 
+// Raise when the reader changes how existing files are read (the app then refreshes saved voice lists).
+export const READER_VERSION = 3;
+
 const STEP = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
 const NAMES = ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B'];
 
@@ -44,6 +47,61 @@ function decodeText(bytes) {
 const child = (el, name) => { if (!el) return null; for (const c of el.children) if (c.nodeName === name) return c; return null; };
 const children = (el, name) => el ? [...el.children].filter(c => c.nodeName === name) : [];
 const text = el => (el && el.textContent || '').trim();
+// Part names that say nothing about the voice (scanners also read staff labels such as "1" or "2 i" as names)
+const isGenericName = n => /^(p\d+|part\s*\d*|voice\s*\d*|voix|stem|staff\s*\d*|track\s*\d+|instrument\s*\d*|unnamed.*|\d+(\s*\S{1,2})?|)$/i.test((n || '').trim())
+  || /[^\p{L}\d\s.&'+-]/u.test(n || ''); // OCR noise such as "an/y)" is not a name either
+
+// Audiveris starts a new part whenever it can't match a system's staves to the previous system,
+// so one choir voice comes back as several fragments that each cover only some measures.
+// A fragment is "on the page" in a measure when Audiveris gave that measure a width. Stitch the
+// fragments back together: in every measure, the n-th part on the page belongs to voice n.
+function stitchScannedParts(root, partNames) {
+  const parts = children(root, 'part').map(p => {
+    const measures = children(p, 'measure');
+    const staves = Math.max(1, ...measures.map(m => parseInt(text(child(child(m, 'attributes'), 'staves'))) || 1));
+    // Divisions and octave clef in force at the start of every measure (needed when switching fragments)
+    let divisions = 1, clefOctave = 0;
+    const states = measures.map(m => {
+      const s = { divisions, clefOctave };
+      for (const a of children(m, 'attributes')) {
+        const d = child(a, 'divisions');
+        if (d) divisions = parseFloat(text(d)) || 1;
+        for (const clef of children(a, 'clef')) {
+          const oc = child(clef, 'clef-octave-change');
+          if ((clef.getAttribute('number') || '1') === '1') clefOctave = oc ? parseInt(text(oc)) || 0 : 0;
+        }
+      }
+      return s;
+    });
+    return { id: p.getAttribute('id'), name: partNames[p.getAttribute('id')] || '', measures, states, staves };
+  });
+  const count = Math.min(...parts.map(p => p.measures.length));
+  if (parts.length < 2 || !count || !parts.some(p => p.measures.some(m => m.hasAttribute('width')))) return null;
+  const active = [];
+  for (let i = 0; i < count; i++) active.push(parts.filter(p => p.measures[i].hasAttribute('width')));
+  // Number of voices: what most measures show
+  const freq = {};
+  active.forEach(a => { if (a.length) freq[a.length] = (freq[a.length] || 0) + 1; });
+  const lanes = Math.max(1, +Object.keys(freq).sort((a, b) => freq[b] - freq[a])[0] || 1);
+  if (lanes >= parts.length) return null; // nothing fragmented
+  const out = Array.from({ length: lanes }, () => ({ measures: [], names: {}, staves: 1 }));
+  const last = out.map((_, k) => parts[Math.min(k, parts.length - 1)]);
+  for (let i = 0; i < count; i++) {
+    out.forEach((lane, k) => {
+      const p = active[i][k] || last[k]; // missing staff: the fragment's own (empty) measure keeps the timing
+      last[k] = p;
+      lane.measures.push({ el: p.measures[i], state: p.states[i], src: p.id });
+      if (active[i][k]) {
+        lane.names[p.name] = (lane.names[p.name] || 0) + 1;
+        lane.staves = Math.max(lane.staves, p.staves);
+      }
+    });
+  }
+  return out.map((lane, k) => {
+    const named = Object.entries(lane.names).filter(([n]) => !isGenericName(n)).sort((a, b) => b[1] - a[1]);
+    return { name: named.length ? named[0][0] : lane.staves > 1 ? 'Piano' : `Voice ${k + 1}`, measures: lane.measures, scanned: true };
+  });
+}
 
 export function parseMusicXML(xml) {
   const doc = new DOMParser().parseFromString(xml, 'application/xml');
@@ -58,18 +116,26 @@ export function parseMusicXML(xml) {
     partNames[sp.getAttribute('id')] = text(child(sp, 'part-name')) || text(child(sp, 'part-abbreviation')) || sp.getAttribute('id');
   }
 
-  const tempos = [], measures = [], timeSigs = [], tracks = [];
+  const tempos = [], measures = [], timeSigs = [], tracks = [], partStarts = [], nominal = [];
+  const scanned = [...root.getElementsByTagName('software')].some(s => /audiveris/i.test(text(s)));
+  const parts = (scanned && stitchScannedParts(root, partNames)) || children(root, 'part').map(p => ({
+    name: partNames[p.getAttribute('id')], measures: children(p, 'measure').map(el => ({ el })), scanned,
+  }));
   let partIndex = 0;
-  for (const part of children(root, 'part')) {
-    const pname = partNames[part.getAttribute('id')] || `Part ${partIndex + 1}`;
+  for (const part of parts) {
+    const pname = part.name || `Part ${partIndex + 1}`;
     let divisions = 1, pos = 0, transpose = 0, hasTranspose = false, clefOctave = 0, lastStart = 0;
     const voices = new Map();
     const openTies = {};
-    let mIndex = 0;
+    let mIndex = 0, src = null, barLen = 4;
+    const starts = (partStarts[partIndex] = []); // where each measure starts in this part's own timeline
 
-    for (const measure of children(part, 'measure')) {
+    for (const { el: measure, state, src: from } of part.measures) {
+      if (state && from !== src) ({ divisions, clefOctave } = state); // switched to another fragment
+      src = from;
       const mStart = pos;
       let maxPos = pos;
+      starts.push(mStart);
       if (partIndex === 0) measures.push({ number: measure.getAttribute('number') || String(mIndex + 1), beat: mStart });
       mIndex++;
       for (const el of measure.children) {
@@ -92,6 +158,7 @@ export function parseMusicXML(xml) {
               const den = parseInt(text(child(time, 'beat-type'))) || 4;
               timeSigs.push({ beat: pos, num, den });
             }
+            if (time) barLen = (parseInt(text(child(time, 'beats'))) || 4) * 4 / (parseInt(text(child(time, 'beat-type'))) || 4);
             break;
           }
           case 'direction': {
@@ -167,9 +234,26 @@ export function parseMusicXML(xml) {
         }
       }
       pos = Math.max(pos, maxPos);
+      if (partIndex === 0) nominal.push(barLen);
     }
+    starts.push(pos);
 
-    const keys = [...voices.keys()].filter(k => voices.get(k).notes.length).sort();
+    let keys = [...voices.keys()].filter(k => voices.get(k).notes.length).sort();
+    if (part.scanned) {
+      // Scans invent extra "voices" for a few stray notes: fold small ones into the staff's main voice.
+      for (const st of new Set(keys.map(k => k.split('|')[0]))) {
+        const own = keys.filter(k => k.startsWith(st + '|')).sort((a, b) => voices.get(b).notes.length - voices.get(a).notes.length);
+        const total = own.reduce((t, k) => t + voices.get(k).notes.length, 0);
+        for (const k of own.slice(1)) {
+          if (voices.get(k).notes.length >= total * 0.25) continue;
+          const main = voices.get(own[0]);
+          main.notes.push(...voices.get(k).notes);
+          main.notes.sort((a, b) => a.start - b.start);
+          voices.delete(k);
+        }
+      }
+      keys = [...voices.keys()].filter(k => voices.get(k).notes.length).sort();
+    }
     const staves = new Set(keys.map(k => k.split('|')[0]));
     const satbGuess = keys.length === 4 && staves.size === 2 ? ['Soprano', 'Alto', 'Tenor', 'Bass'] : null;
     keys.forEach((k, i) => {
@@ -178,6 +262,7 @@ export function parseMusicXML(xml) {
       if (keys.length > 1) {
         if (satbGuess) name = `${satbGuess[i]} (${pname})`;
         else if (keys.length === 2 && staves.size === 1) name = `${pname} – ${i === 0 ? 'upper' : 'lower'}`;
+        else if (keys.length === 2 && staves.size === 2) name = `${pname} – ${i === 0 ? 'right hand' : 'left hand'}`;
         else name = `${pname} – ${staves.size > 1 ? `staff ${+v.staff}, ` : ''}voice ${+v.voice}`;
       }
       let notes = monophonize(v.notes);
@@ -186,11 +271,44 @@ export function parseMusicXML(xml) {
         const med = median(notes.map(n => n.midi));
         if (med > 64) notes.forEach(n => n.midi += 12 * v.clefOctave);
       }
-      tracks.push({ name, notes });
+      tracks.push({ name, notes, part: partIndex });
     });
     partIndex++;
   }
+  alignToBarGrid(partStarts, nominal, tracks, measures, tempos, timeSigs);
   return buildSong({ title, tracks, measures, tempos, timeSigs });
+}
+
+// Every part keeps its own clock, so one misread rhythm (common in scans) would push that voice out of
+// step with the others for the rest of the song. Put all parts on one bar grid: each measure gets the
+// length most parts agree on (or the time signature's), and notes keep their place inside the measure.
+function alignToBarGrid(partStarts, nominal, tracks, measures, tempos, timeSigs) {
+  const count = Math.min(...partStarts.map(s => s.length - 1));
+  if (!(count > 0)) return;
+  const grid = [0];
+  for (let m = 0; m < count; m++) {
+    const votes = new Map();
+    for (const s of partStarts) { const l = Math.round((s[m + 1] - s[m]) * 1e4) / 1e4; votes.set(l, (votes.get(l) || 0) + 1); }
+    const top = Math.max(...votes.values());
+    const best = [...votes.keys()].filter(l => votes.get(l) === top);
+    const nom = nominal[m] ?? 4;
+    const len = best.length === 1 ? best[0] : best.some(l => Math.abs(l - nom) < 1e-3) ? nom : Math.max(...best);
+    grid.push(grid[m] + len);
+  }
+  const mapper = starts => (t, isEnd) => {
+    let m = 0;
+    while (m < count - 1 && (isEnd ? starts[m + 1] < t - 1e-6 : starts[m + 1] <= t + 1e-6)) m++;
+    return grid[m] + (t - starts[m]);
+  };
+  const maps = partStarts.map(mapper);
+  for (const t of tracks) {
+    const map = maps[t.part];
+    for (const n of t.notes) { n.start = map(n.start); n.end = Math.max(n.start + 1e-3, map(n.end, true)); }
+    t.notes = monophonize(t.notes.sort((a, b) => a.start - b.start));
+    delete t.part;
+  }
+  measures.forEach((x, i) => { if (i <= count) x.beat = grid[i]; });
+  for (const list of [tempos, timeSigs]) for (const x of list) x.beat = maps[0](x.beat);
 }
 
 // ---------------------------------------------------------------- MIDI
@@ -316,9 +434,10 @@ function buildSong({ title, tracks, measures, tempos, timeSigs }) {
   tracks = tracks.filter(t => t.notes.length);
   // Scanned scores often have no useful part names: call 4 unnamed voices Soprano/Alto/Tenor/Bass.
   const base = t => t.name.split(' – ')[0].trim();
-  const generic = n => /^(p\d+|part\s*\d*|voice\s*\d*|voix|stem|staff\s*\d*|track\s*\d+|instrument\s*\d*|unnamed.*|)$/i.test(n);
-  if (tracks.length === 4 && (tracks.every(t => generic(base(t))) || new Set(tracks.map(base)).size === 1)) {
-    ['Soprano', 'Alto', 'Tenor', 'Bass'].forEach((n, i) => { tracks[i].name = n; });
+  // (a rehearsal piano part is left out of the count)
+  const voices = tracks.filter(t => !/piano|keyboard|klavier|accomp/i.test(t.name));
+  if (voices.length === 4 && (voices.every(t => isGenericName(base(t))) || new Set(voices.map(base)).size === 1)) {
+    ['Soprano', 'Alto', 'Tenor', 'Bass'].forEach((n, i) => { voices[i].name = n; });
   }
   let endBeat = 0;
   for (const t of tracks) {
