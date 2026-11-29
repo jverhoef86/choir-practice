@@ -12,6 +12,7 @@ It runs on Google Cloud Run.
 - `GET /jobs/<id>/result` → the score as MusicXML
 
 Uploads are deleted when a job finishes, and results are kept in memory for one hour.
+Watermarks such as "For Preview Only" are removed from PDFs first when they are a separate layer.
 Lyrics are read with OCR in English, Dutch, German, French, Latin, Italian and Spanish.
 
 ## Staying inside the free tier
