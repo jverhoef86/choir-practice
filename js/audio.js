@@ -6,6 +6,8 @@ export class AudioEngine {
     this.inputs = new Map();   // "deviceId|channel" -> AnalyserNode
     this.streams = new Map();  // deviceId -> {stream, source, splitter}
     this.echoCancellation = localStorage.getItem('cp-aec') === '1';
+    const sens = localStorage.getItem('cp-sens');
+    this.sensitivity = sens == null ? 1 : +sens; // 0 normal, 1 high, 2 very high
   }
 
   ensure() {
@@ -97,7 +99,7 @@ export class AudioEngine {
           deviceId: deviceId ? { exact: deviceId } : undefined,
           echoCancellation: this.echoCancellation,
           noiseSuppression: false,
-          autoGainControl: false,
+          autoGainControl: this.sensitivity >= 2, // the browser turns quiet mics up
           channelCount: { ideal: 2 },
         },
       });
@@ -121,6 +123,12 @@ export class AudioEngine {
     for (const s of this.streams.values()) s.stream.getTracks().forEach(t => t.stop());
     this.streams.clear();
     this.inputs.clear();
+  }
+
+  setSensitivity(v) {
+    this.sensitivity = v;
+    localStorage.setItem('cp-sens', String(v));
+    this.releaseInputs();
   }
 
   setEchoCancellation(on) {

@@ -2,9 +2,10 @@ import { parseScoreFile, midiName, READER_VERSION } from './parsers.js';
 import * as store from './storage.js';
 import { AudioEngine } from './audio.js';
 import { Session, DIFFICULTIES } from './game.js';
-import { PitchDetector, freqToMidi } from './pitch.js';
+import { PitchDetector, freqToMidi, levelOf } from './pitch.js';
 import { PdfView } from './pdfview.js';
 import { syncSong, syncKey } from './sync.js';
+import { lyricsFromPdf, PDF_LYRICS_VERSION } from './pdflyrics.js';
 import { SCAN_SERVER, APP_VERSION } from './config.js';
 
 const IS_MOBILE = /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) || matchMedia('(pointer: coarse)').matches;
@@ -150,11 +151,46 @@ function syncRec(id) {
   return job;
 }
 
+// ---------------------------------------------------------------- words from the PDF's text
+// A scanned song whose PDF was made on a computer has the exact words as text in the PDF:
+// they fill in (and correct) the words the scan read from the picture.
+const pdfLyricsKey = rec => {
+  const s = rec.files?.score, p = rec.files?.pdf;
+  if (!s || !p || !/\(scanned\)/.test(s.name) || (p.type || '').startsWith('image/')) return null;
+  return [PDF_LYRICS_VERSION, p.blob?.size, s.blob?.size].join('|');
+};
+const pdfLyricsJobs = new Map();
+function addPdfLyrics(id) { // -> { filled, fixed } when words were added, else null
+  if (pdfLyricsJobs.has(id)) return pdfLyricsJobs.get(id);
+  const job = (async () => {
+    const rec = await store.getSong(id);
+    const key = rec && pdfLyricsKey(rec);
+    if (!key || rec.pdfLyrics === key) return null;
+    let r = null;
+    try { r = await lyricsFromPdf(await rec.files.score.blob.text(), rec.files.pdf.blob); }
+    catch (e) { console.warn('PDF words', e); return null; } // e.g. offline: try again next time
+    const fresh = await store.getSong(id);
+    if (!fresh || pdfLyricsKey(fresh) !== key) return null;
+    const changed = !!(r && (r.filled || r.fixed));
+    if (changed) {
+      const old = fresh.files.score;
+      fresh.files.score = fileRec(new File([r.xml], old.name, { type: old.type || 'application/vnd.recordare.musicxml+xml' }));
+    }
+    fresh.pdfLyrics = pdfLyricsKey(fresh);
+    await store.putSong(fresh);
+    return changed ? r : null;
+  })().finally(() => pdfLyricsJobs.delete(id));
+  pdfLyricsJobs.set(id, job);
+  return job;
+}
+
 async function syncAll() {
   const songs = await store.listSongs();
   let any = false;
-  for (const r of songs) {
-    if (!needsSync(r)) continue;
+  for (const r0 of songs) {
+    if (pdfLyricsKey(r0) && r0.pdfLyrics !== pdfLyricsKey(r0)) await addPdfLyrics(r0.id);
+    const r = await store.getSong(r0.id);
+    if (!r || !needsSync(r)) continue;
     await syncRec(r.id);
     any = true;
   }
@@ -266,8 +302,13 @@ function guessVoice(p, idx, song) {
 
 async function openSong(id, err = '') {
   teardown();
-  const rec = await store.getSong(id);
+  let rec = await store.getSong(id);
   if (!rec) return showLibrary();
+  if (pdfLyricsKey(rec) && rec.pdfLyrics !== pdfLyricsKey(rec)) {
+    const r = await addPdfLyrics(id);
+    rec = (await store.getSong(id)) || rec;
+    if (r) toast(`Took the words from the PDF's text: ${r.filled} word(s) added${r.fixed ? `, ${r.fixed} misread word(s) corrected` : ''}.`, 6000);
+  }
   let song = null;
   if (rec.files.score) {
     try { song = await readRec(rec); }
@@ -300,7 +341,7 @@ async function openSong(id, err = '') {
     syncRec(rec.id).then(fresh => {
       if (state.screen !== 'setup' || state.rec?.id !== rec.id || !fresh) return;
       if (fresh.sync?.key === syncKey(fresh, READER_VERSION)) {
-        toast(`The notes now follow the recording${fresh.sync.quality < 0.85 ? ' — but not everywhere: the notes and the recording differ in places' : ''}.`, 5000);
+        toast(`The notes now follow the recording${fresh.sync.quality < 0.7 ? ' — but not everywhere: the notes and the recording differ in places' : ''}.`, 5000);
         openSong(rec.id);
       } else renderSetup();
     });
@@ -386,6 +427,7 @@ function renderSetup(err = '') {
           <button data-act="add-player">+ Add singer</button>
           <button class="ghost" data-act="mics">🎤 Allow microphones</button>
           <label class="check"><input type="checkbox" data-aec ${engine.echoCancellation ? 'checked' : ''}> Echo cancellation (no headphones)</label>
+          <label class="check">Mic sensitivity <select data-sens>${['Normal', 'High', 'Very high (boosts quiet mics)'].map((t, i) => `<option value="${i}" ${engine.sensitivity === i ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
         </div>
         <p class="hint">Wear headphones so the microphone only hears you. Several singers can share one stereo audio interface: give each one Left or Right. You are scored on the pitch class, so singing an octave higher or lower still counts.</p>
       </section>
@@ -420,7 +462,7 @@ function renderSetup(err = '') {
             <label>Latency compensation (ms)<input type="number" min="0" max="500" step="10" value="${s.latency}" data-s="latency" data-type="num"></label>
             <label>Visible time window (s)<input type="number" min="4" max="20" step="1" value="${s.window}" data-s="window" data-type="num"></label>
             ${f.audio && f.score ? `<label class="check"><input type="checkbox" data-s="followRec" ${s.followRec !== false ? 'checked' : ''} ${synced ? '' : 'disabled'}> Notes follow the recording's timing</label>
-            <p class="hint">${synced ? `✓ Synced to the recording${rec.sync.quality < 0.85 ? ` — about ${Math.round(rec.sync.quality * 100)}% fits well; where the notes and the recording differ (misread repeats, extra bars) it can drift` : ''}.` : syncing.has(rec.id) ? '⏳ Listening to the recording to line the notes up…' : rec.syncFailed ? '⚠ Could not sync to this recording.' : ''}
+            <p class="hint">${synced ? `✓ Synced to the recording${rec.sync.quality < 0.7 ? ` — about ${Math.round(rec.sync.quality * 100)}% fits well; where the notes and the recording differ (misread repeats, extra bars) it can drift` : ''}.` : syncing.has(rec.id) ? '⏳ Listening to the recording to line the notes up…' : rec.syncFailed ? '⚠ Could not sync to this recording.' : ''}
             <button class="ghost small" data-act="resync" ${syncing.has(rec.id) ? 'disabled' : ''}>🔄 Sync again</button></p>` : ''}
             ${f.audio ? `<label>Recording offset (s)<input type="number" step="0.05" value="${s.audioOffset}" data-s="audioOffset" data-type="num"></label>
             <p class="hint">${synced && s.followRec !== false ? 'Fine-tuning: a positive offset makes the recording play earlier, negative later. A tempo override switches the sync off.' : 'Offset = the time in the recording where the first measure starts. If the recording is faster or slower than the score, set the tempo override to its BPM.'}</p>` : ''}
@@ -481,7 +523,7 @@ async function toggleTest(pid, btn) {
   const p = players.find(x => x.id === pid);
   try {
     const an = await engine.getInput(p.deviceId || '', p.channel || 'mono');
-    const det = new PitchDetector(engine.ctx.sampleRate);
+    const det = new PitchDetector(engine.ctx.sampleRate, engine.sensitivity);
     const buf = new Float32Array(an.fftSize);
     const t = { raf: 0 };
     state.tests.set(pid, t);
@@ -491,7 +533,7 @@ async function toggleTest(pid, btn) {
       if (!el || !state.tests.has(pid)) { state.tests.delete(pid); return; }
       an.getFloatTimeDomainData(buf);
       const r = det.detect(buf);
-      el.querySelector('.meter i').style.width = Math.min(100, r.rms * 600) + '%';
+      el.querySelector('.meter i').style.width = (levelOf(r.rms) * 100) + '%';
       el.querySelector('.pitch').textContent = r.freq ? midiName(freqToMidi(r.freq)) : '–';
       t.raf = requestAnimationFrame(loop);
     };
@@ -799,6 +841,10 @@ function onField(e) {
     saveSettings();
     const h = app.querySelector('.screen-bar h1');
     if (h) h.textContent = state.rec.title;
+  } else if (el.dataset.sens != null && e.type === 'change') {
+    stopTests();
+    engine.setSensitivity(+el.value);
+    app.querySelectorAll('[data-act="test"]').forEach(b => { b.textContent = 'Test mic'; });
   } else if (el.dataset.aec != null && e.type === 'change') {
     stopTests();
     engine.setEchoCancellation(el.checked);

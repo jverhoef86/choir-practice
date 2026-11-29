@@ -2,7 +2,7 @@
 const PDFJS = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/';
 let lib = null;
 
-async function loadLib() {
+export async function loadLib() {
   if (!lib) {
     lib = await import(PDFJS + 'pdf.min.mjs');
     lib.GlobalWorkerOptions.workerSrc = PDFJS + 'pdf.worker.min.mjs';

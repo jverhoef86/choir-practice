@@ -1,6 +1,6 @@
 // A singing session: scrolling note lanes per singer, pitch tracking, scoring, playback.
 import { makeClock, midiName } from './parsers.js';
-import { PitchDetector, freqToMidi } from './pitch.js';
+import { PitchDetector, freqToMidi, levelOf } from './pitch.js';
 import { syncClock } from './sync.js';
 
 export const DIFFICULTIES = ['Easy', 'Medium', 'Hard'];
@@ -102,7 +102,7 @@ export class Session {
       try {
         lane.analyser = await this.engine.getInput(lane.player.deviceId || '', lane.player.channel || 'mono');
         lane.buf = new Float32Array(lane.analyser.fftSize);
-        lane.detector = new PitchDetector(this.ctx.sampleRate);
+        lane.detector = new PitchDetector(this.ctx.sampleRate, this.engine.sensitivity);
       } catch (e) {
         lane.error = 'mic unavailable';
         errors.push(`${lane.player.name}: ${e.message}`);
@@ -343,10 +343,14 @@ export class Session {
       }
       return;
     }
+    // The recording leads: the notes are nudged to stay with it, so the two never drift apart.
+    // Only a big gap (after a stall) makes the recording jump.
+    const d = a.currentTime - exp;
     const now = performance.now();
-    if (now - (this.lastSync || 0) > 500) {
-      this.lastSync = now;
-      if (Math.abs(a.currentTime - exp) > 0.15) a.currentTime = exp;
+    if (Math.abs(d) > 0.3) {
+      if (now - (this.lastSync || 0) > 500) { this.lastSync = now; a.currentTime = exp; }
+    } else if (Math.abs(d) > 0.005 && !a.seeking) {
+      this.anchorSong += d * 0.1;
     }
   }
 
@@ -527,7 +531,7 @@ export class Session {
       g.textAlign = 'right'; g.font = '700 17px system-ui, sans-serif'; g.fillStyle = '#fff';
       g.fillText(String(lane.score).padStart(4, ' '), x + w - 12, y + head / 2);
       // mic level
-      const lv = clamp((lane.level || 0) * 6, 0, 1);
+      const lv = levelOf(lane.level);
       g.fillStyle = 'rgba(255,255,255,0.15)'; g.fillRect(x + w - 150, y + head / 2 - 3, 60, 6);
       g.fillStyle = color; g.fillRect(x + w - 150, y + head / 2 - 3, 60 * lv, 6);
     }

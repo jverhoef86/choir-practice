@@ -1,12 +1,13 @@
 // YIN pitch detector tuned for singing voices (≈60–1200 Hz).
 export class PitchDetector {
-  constructor(sampleRate) {
+  // sensitivity 0 = normal, 1 = high (default), 2 = very high: quieter singing still counts.
+  constructor(sampleRate, sensitivity = 1) {
     this.factor = sampleRate > 32000 ? 2 : 1; // decimate: 48k -> 24k is plenty for voice
     this.sr = sampleRate / this.factor;
     this.minF = 60;
     this.maxF = 1200;
-    this.gate = 0.006;      // RMS below this = silence
-    this.threshold = 0.15;  // YIN aperiodicity threshold
+    this.gate = [0.005, 0.0022, 0.0009][sensitivity] ?? 0.0022;      // RMS below this = silence
+    this.threshold = [0.15, 0.2, 0.25][sensitivity] ?? 0.2;  // YIN aperiodicity threshold (higher = accepts breathier voices)
   }
 
   detect(input) {
@@ -58,3 +59,6 @@ export class PitchDetector {
 }
 
 export const freqToMidi = f => 69 + 12 * Math.log2(f / 440);
+
+// Mic level 0..1 on a dB scale (-60 dB .. -12 dB), so quiet singing still shows on the meter.
+export const levelOf = rms => Math.max(0, Math.min(1, (20 * Math.log10(rms || 1e-9) + 60) / 48));

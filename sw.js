@@ -1,9 +1,9 @@
 // Offline support: serve the app from the cache, refresh the cache in the background.
-const VERSION = 'v13';
+const VERSION = 'v14';
 const CACHE = 'choir-practice-' + VERSION;
 const SHELL = [
   './', 'index.html', 'manifest.webmanifest', 'css/style.css',
-  'js/app.js', 'js/audio.js', 'js/game.js', 'js/parsers.js', 'js/pitch.js', 'js/storage.js', 'js/zip.js', 'js/pdfview.js', 'js/config.js', 'js/sync.js',
+  'js/app.js', 'js/audio.js', 'js/game.js', 'js/parsers.js', 'js/pitch.js', 'js/storage.js', 'js/zip.js', 'js/pdfview.js', 'js/config.js', 'js/sync.js', 'js/pdflyrics.js',
   'demo/old-hundredth.musicxml', 'icons/icon-192.png', 'icons/icon-512.png',
 ];
 const PDFJS = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/';

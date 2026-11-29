@@ -18,7 +18,7 @@ The offline cache is switched off on localhost. When you publish changes, bump `
 ## What it does
 - **Library**: add songs with a notes file (MusicXML `.musicxml/.xml/.mxl` or MIDI), the PDF score and an optional recording. Everything is stored in the browser (IndexedDB) and nothing is uploaded.
 - **Voices**: each part (S/A/T/B, divisi, or any number of parts) becomes a voice you can pick. Piano-style choir scores with 2 staves × 2 voices are split into Soprano/Alto/Tenor/Bass.
-- **Singers**: several singers at once, each with a name, colour, voice part and microphone (or the left/right channel of a stereo interface).
+- **Singers**: several singers at once, each with a name, colour, voice part and microphone (or the left/right channel of a stereo interface). *Mic sensitivity* (Normal / High / Very high) sets how quiet singing can be and still count; Very high also lets the browser turn a quiet microphone up.
 - **Singing**: notes scroll by as bars with lyrics underneath, your pitch is drawn live, hit notes fill up, phrases get "Perfect!/Great!/Good" feedback, and you get a score out of 10 000 (9 000 for the notes, 1 000 line bonus). Pitch is compared regardless of octave.
 - **Rehearsal tools**: tempo 40–130% (live), loop a measure range, one measure of count-in, a mixer per voice ("only my part" / "without my part"), the other voices drawn faintly, and the PDF next to the notes.
 - **Results**: score, level, % of the notes on pitch, and the weakest measures with a button to loop them. High scores are kept per song.
@@ -29,6 +29,10 @@ The file is sent to the scan server in [`scan-server/`](scan-server) (Audiveris 
 notes, rhythms and lyrics and sends back a MusicXML file. Pages without music (title or text pages) are skipped automatically. It takes about a minute per page, plus a minute or two
 to wake the server up. Scanning is never perfect: compare the result with the sheet music. You can download the notes
 file, fix it in MuseScore and add it back.
+
+Lyrics: when the PDF was made on a computer (Finale, Sibelius, MuseScore…), the words are in the PDF as real text.
+The app then takes the words from the PDF itself (exact) and puts them under the notes the scan found, filling in
+and correcting what the scan read from the picture. A scanned paper copy (a PDF of photos) only has the scan's reading.
 
 Complex scores (divisi, solos, piano, staves that change from page to page) often come back with each voice split into
 pieces, for example one per page. Use **⊕ Combine** next to a singer to tick all the pieces of your part; each piece
@@ -44,7 +48,9 @@ You can also convert files yourself: MuseScore Studio (*File → Import PDF*, th
 
 ## Limitations
 When a song has both notes and a recording, the app listens to the recording (in your browser, nothing is uploaded)
-and lines the notes up with it bar by bar, so the notes follow its tempo, slow-downs included. Repeats with 1st/2nd
+and lines the notes up with it, so the notes follow its tempo. The tempo is kept steady and only changes where the
+recording clearly changes it (a slow-down, a held note); while you sing, the notes follow the recording's playback
+exactly. Repeats with 1st/2nd
 endings are played. Because scans often misread repeat signs, the app tries the score with and without its repeats and
 keeps whichever matches the recording best. Where the notes and the recording really differ (missing or extra bars,
 D.C./D.S. jumps, which aren't followed) the sync can drift there; *Timing & sync* says how much of the song fits well.

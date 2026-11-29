@@ -3,7 +3,7 @@
 // matched with dynamic time warping. Runs entirely in the browser.
 import { makeClock } from './parsers.js';
 
-export const SYNC_VERSION = 1;
+export const SYNC_VERSION = 2;
 const SR = 11025, N = 4096, HOP = 1024, FT = HOP / SR; // ~93 ms per frame
 
 export function syncKey(rec, readerVersion) {
@@ -227,31 +227,164 @@ function align(song, A) {
     const f = t / sdt - 0.5, i = Math.max(0, Math.min(n - 1, Math.floor(f))), k = Math.min(n - 1, i + 1), w = Math.max(0, Math.min(1, f - i));
     return ((res.rj[i] * (1 - w) + res.rj[k] * w) * scale) * FT + N / 2 / SR;
   };
-  // one point per bar, smoothed a little, always moving forward
-  const beats = [...song.measures.map(mm => mm.beat), song.endBeat].filter((b, i, a) => i === 0 || b > a[i - 1] + 1e-6);
-  const raw = beats.map(b => recAt(clock.toSec(b)));
-  // the end of the last note is vague in a recording (it fades out): continue the tempo of the bar before
-  const L = raw.length - 1;
-  if (L >= 2) {
-    const k = (raw[L - 1] - raw[L - 2]) / (clock.toSec(beats[L - 1]) - clock.toSec(beats[L - 2]));
-    raw[L] = raw[L - 1] + k * (clock.toSec(beats[L]) - clock.toSec(beats[L - 1]));
-  }
-  const sm = raw.map((v, i) => (i === 0 || i === raw.length - 1) ? v : (raw[i - 1] + 2 * v + raw[i + 1]) / 4);
-  const points = [];
-  for (let i = 0; i < beats.length; i++) {
-    let s = sm[i];
-    if (points.length) {
-      const [pb, ps] = points[points.length - 1];
-      const nominal = clock.toSec(beats[i]) - clock.toSec(pb);
-      s = Math.max(s, ps + nominal / ratio * 0.3);
+  // Where the recording is at every beat (and half beat) of the notes, then a steady-tempo fit through it.
+  const bars = [...song.measures.map(mm => mm.beat), song.endBeat].filter((b, i, a) => i === 0 || b > a[i - 1] + 1e-6);
+  const sounding = beat => song.tracks.some(tr => tr.notes.some(nn => nn.start <= beat + 1e-6 && nn.end > beat + 1e-6));
+  const lastOnset = Math.max(...song.tracks.flatMap(tr => tr.notes.map(nn => nn.start)));
+  const data = []; // per bar: [[beat, sec, weight], ...]
+  for (let k = 0; k + 1 < bars.length; k++) {
+    const pts = [];
+    for (let b = bars[k]; b < bars[k + 1] - 1e-6; b += 0.5) {
+      // rests and the fading last note say little about where the recording is
+      const w = (b > lastOnset + 1e-6 ? 0.2 : 1) * (sounding(b) ? 1 : 0.3);
+      pts.push([b, recAt(clock.toSec(b)), w]);
     }
-    points.push([beats[i], +s.toFixed(3)]);
+    data.push(pts);
   }
-  // How much of it is believable: bars whose tempo stays near the song's usual tempo
-  // (a misread score or a recording that does something else gives wildly changing tempos).
-  const bpm = [];
-  for (let i = 1; i < points.length; i++) bpm.push((points[i][0] - points[i - 1][0]) / Math.max(1e-3, points[i][1] - points[i - 1][1]));
-  const med = [...bpm].sort((a, b) => a - b)[bpm.length >> 1] || 1;
-  const quality = bpm.length ? bpm.filter(v => v > med / 1.5 && v < med * 1.5).length / bpm.length : 0;
-  return { points, quality: +quality.toFixed(2), cost: +res.avg.toFixed(3), shift: res.shift, ratio: +ratio.toFixed(3) };
+  const fit = steadyFit(data, bars);
+  const points = fit.points.map(([b, s]) => [b, +s.toFixed(3)]);
+  // How much of it is believable: beats close to the steady fit, in stretches at a sensible tempo
+  // (a misread score or a recording that does something else gives wild jumps and tempos).
+  return { points, quality: fit.quality, cost: +res.avg.toFixed(3), shift: res.shift, ratio: +ratio.toFixed(3), tempos: fit.tempos };
+}
+
+// Fits "the tempo stays the same for a while, then changes" through noisy positions.
+// data[k] = the [beat, sec, weight] points of bar k; bars[k] = the beat bar k starts on.
+// Tempo may only change on a bar line, and each change has to earn its place (fewer = steadier).
+export function steadyFit(data, bars) {
+  const K = data.length;
+  const flat = data.flat();
+  const N = flat.length;
+  const off = [0]; for (const d of data) off.push(off[off.length - 1] + d.length);
+  const w0 = flat.map(p => p[2]);
+  let w = w0.slice();
+  // noise level: how much positions wobble around a line through their neighbours
+  const loc = [];
+  for (let i = 4; i < N - 4; i++) {
+    const a = flat[i - 4], b = flat[i + 4], p = flat[i];
+    loc.push(Math.abs(p[1] - (a[1] + (b[1] - a[1]) * (p[0] - a[0]) / (b[0] - a[0] || 1))));
+  }
+  loc.sort((x, y) => x - y);
+  let sigma = Math.max(0.04, 1.4826 * (loc[loc.length >> 1] || 0.05));
+  const minBars = Math.min(2, K);
+  let knots = [0, K], vals = null;
+  for (let iter = 0; iter < 4; iter++) {
+    // weighted prefix sums, so the error of any run of bars costs O(1)
+    const P = Array.from({ length: 6 }, () => new Float64Array(N + 1));
+    for (let i = 0; i < N; i++) {
+      const [x, y] = flat[i], ww = w[i];
+      const add = [ww, ww * x, ww * y, ww * x * x, ww * x * y, ww * y * y];
+      for (let q = 0; q < 6; q++) P[q][i + 1] = P[q][i] + add[q];
+    }
+    const sse = (ka, kb) => { // bars ka .. kb-1
+      const i = off[ka], j = off[kb];
+      const [W, Sx, Sy, Sxx, Sxy, Syy] = P.map(a => a[j] - a[i]);
+      if (W <= 1e-9) return 0;
+      const vx = Sxx - Sx * Sx / W, cv = Sxy - Sx * Sy / W, vy = Syy - Sy * Sy / W;
+      return Math.max(0, vx > 1e-9 ? vy - cv * cv / vx : vy);
+    };
+    const lambda = 8 * Math.log(Math.max(N, 3)) * sigma * sigma;
+    const F = new Float64Array(K + 1).fill(Infinity), from = new Int32Array(K + 1);
+    F[0] = 0;
+    for (let kb = minBars; kb <= K; kb++) {
+      for (let ka = 0; ka <= kb - minBars; ka++) {
+        if (F[ka] === Infinity) continue;
+        if (ka > 0 && ka < minBars) continue;
+        const v = F[ka] + sse(ka, kb) + lambda;
+        if (v < F[kb]) { F[kb] = v; from[kb] = ka; }
+      }
+    }
+    knots = [K];
+    for (let kb = K; kb > 0;) { kb = from[kb]; knots.unshift(kb); }
+    vals = continuousFit(flat, w, knots.map(k => bars[k]));
+    // points far from the fit (the alignment got lost there for a moment) count for less
+    const res = flat.map(([x, y]) => y - evalKnots(knots.map(k => bars[k]), vals, x));
+    const ar = res.map(Math.abs).sort((a, b) => a - b);
+    sigma = Math.max(0.04, 1.4826 * (ar[ar.length >> 1] || 0.05));
+    w = w0.map((ww, i) => ww * Math.min(1, 2.5 * sigma / (Math.abs(res[i]) || 1e-9)));
+  }
+  // A quick speed-up followed by a slow-down (or the other way round) that lands back on the same
+  // tempo is the matching losing its way for a few bars (often a misread bar), not the singers:
+  // keep the tempo steady through it.
+  const tempoOf = (ka, kb2) => (bars[knots[kb2]] - bars[knots[ka]]) / Math.max(1e-6, vals[kb2] - vals[ka]);
+  for (let changed = true; changed;) {
+    changed = false;
+    for (let len = 4; len >= 2 && !changed; len--) {
+      for (let i = 0; i + len < knots.length && !changed; i++) {
+        const j = i + len; // segments i .. j-1, knots i .. j
+        if (knots[j] - knots[i] > 12) continue;
+        const run = tempoOf(i, j);
+        const nb = [];
+        if (i > 0) nb.push(tempoOf(i - 1, i));
+        if (j < knots.length - 1) nb.push(tempoOf(j, j + 1));
+        if (!nb.length || nb.some(t => Math.abs(Math.log(t / run)) > Math.log(1.12))) continue;
+        // it has to rush AND drag (a real slow-down, like a held note, only goes one way)
+        let fast = false, slow = false;
+        for (let s = i; s < j; s++) {
+          const r = Math.log(tempoOf(s, s + 1) / run);
+          if (r > Math.log(1.15)) fast = true;
+          if (r < -Math.log(1.15)) slow = true;
+        }
+        if (!fast || !slow) continue;
+        knots.splice(i + 1, len - 1);
+        vals = continuousFit(flat, w, knots.map(k => bars[k]));
+        changed = true;
+      }
+    }
+  }
+  const kb = knots.map(k => bars[k]);
+  const points = kb.map((b, i) => [b, vals[i]]);
+  // Songs slow down at the end, they don't rush: a fast last stretch is the final chord fading out
+  // (it's hard to tell where it ends), so carry on at the tempo before it.
+  const L = points.length - 1;
+  if (L >= 2) {
+    const spb = (i) => (points[i][1] - points[i - 1][1]) / (points[i][0] - points[i - 1][0]);
+    if (spb(L) < spb(L - 1) / 1.1) points[L][1] = points[L - 1][1] + spb(L - 1) * (points[L][0] - points[L - 1][0]);
+  }
+  // keep it moving forward
+  for (let i = 1; i < points.length; i++) points[i][1] = Math.max(points[i][1], points[i - 1][1] + 0.05 * (points[i][0] - points[i - 1][0]));
+  const tempos = [];
+  for (let i = 1; i < points.length; i++) tempos.push([points[i - 1][0], 60 * (points[i][0] - points[i - 1][0]) / (points[i][1] - points[i - 1][1])]);
+  // believable: close to the fit, in a stretch whose tempo is near the song's usual one
+  const byBeats = tempos.map(([b], i) => [tempos[i][1], points[i + 1][0] - b]).sort((a, b) => a[0] - b[0]);
+  let half = byBeats.reduce((a, t) => a + t[1], 0) / 2, med = byBeats[0]?.[1] ? byBeats[0][0] : 0;
+  for (const [t, len] of byBeats) { med = t; half -= len; if (half <= 0) break; }
+  let good = 0, tot = 0;
+  for (let i = 0; i < N; i++) {
+    const [x, y, ww] = flat[i];
+    if (ww < 0.5) continue;
+    const seg = Math.max(0, Math.min(tempos.length - 1, kb.findIndex(b => b > x) - 1));
+    const t = tempos[seg]?.[1] || med;
+    tot++;
+    if (Math.abs(y - evalKnots(kb, vals, x)) < Math.max(0.25, 2 * sigma) && t > med / 1.35 && t < med * 1.35) good++;
+  }
+  return { points, tempos: tempos.map(([b, t]) => [b, Math.round(t)]), quality: tot ? +(good / tot).toFixed(2) : 0 };
+}
+
+function evalKnots(kx, v, x) {
+  let i = 0;
+  while (i < kx.length - 2 && x >= kx[i + 1]) i++;
+  return v[i] + (v[i + 1] - v[i]) * (x - kx[i]) / (kx[i + 1] - kx[i]);
+}
+
+// Least-squares line through the points that bends only at the knots (tridiagonal system).
+function continuousFit(flat, w, kx) {
+  const m = kx.length, a = new Float64Array(m), d = new Float64Array(m), c = new Float64Array(m), r = new Float64Array(m);
+  for (let i = 0; i < flat.length; i++) {
+    const [x, y] = flat[i], ww = w[i];
+    let k = 0;
+    while (k < m - 2 && x >= kx[k + 1]) k++;
+    const t = Math.max(0, Math.min(1, (x - kx[k]) / (kx[k + 1] - kx[k]))), p = 1 - t;
+    d[k] += ww * p * p; d[k + 1] += ww * t * t; c[k] += ww * p * t; r[k] += ww * p * y; r[k + 1] += ww * t * y;
+  }
+  for (let k = 0; k < m; k++) d[k] += 1e-6;
+  for (let k = 1; k < m; k++) a[k] = c[k - 1];
+  // Thomas algorithm
+  const cp = new Float64Array(m), rp = new Float64Array(m);
+  cp[0] = c[0] / d[0]; rp[0] = r[0] / d[0];
+  for (let k = 1; k < m; k++) { const den = d[k] - a[k] * cp[k - 1]; cp[k] = c[k] / den; rp[k] = (r[k] - a[k] * rp[k - 1]) / den; }
+  const v = new Float64Array(m);
+  v[m - 1] = rp[m - 1];
+  for (let k = m - 2; k >= 0; k--) v[k] = rp[k] - cp[k] * v[k + 1];
+  return Array.from(v);
 }
