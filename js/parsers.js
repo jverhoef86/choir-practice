@@ -6,7 +6,7 @@
 import { unzip } from './zip.js';
 
 // Raise when the reader changes how existing files are read (the app then refreshes saved voice lists).
-export const READER_VERSION = 9;
+export const READER_VERSION = 10;
 
 const STEP = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
 const NAMES = ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B'];
@@ -421,7 +421,7 @@ function splitClosedStaff(vs) {
 // Choir scores often print the words once for several voices (e.g. only under the Soprano/Alto staff).
 // A voice with few words borrows them from a voice that starts a note at the same moment.
 // Also tidies OCR noise around words ("**Ding", "Ding '").
-function shareLyrics(tracks) {
+function shareLyrics(tracks, measures) {
   for (const t of tracks) for (const n of t.notes) {
     if (n.lyric) n.lyric = n.lyric.replace(/^[^\p{L}\d(]+/u, '').replace(/\s+['`´"*]+(?=-?$)/u, '').trim();
   }
@@ -437,6 +437,28 @@ function shareLyrics(tracks) {
       if (n.lyric && !at.has(k)) at.set(k, n.lyric);
     }
     for (const n of t.notes) if (!n.lyric) n.lyric = at.get(Math.round(n.start * 1000)) || '';
+  }
+  // Bar by bar: where a voice has (almost) no words in a bar but another voice sings the same rhythm
+  // there with words (choirs often sing the same text together; the scan only caught one copy).
+  if (!measures?.length) return;
+  const singers = tracks.filter(t => !isAccomp(t));
+  const bounds = measures.map(m => m.beat);
+  const barOf = b => { let lo = 0, hi = bounds.length - 1; while (lo < hi) { const m = (lo + hi + 1) >> 1; if (bounds[m] <= b + 1e-6) lo = m; else hi = m - 1; } return lo; };
+  const byBar = t => { const m = new Map(); for (const n of t.notes) { const k = barOf(n.start); if (!m.has(k)) m.set(k, []); m.get(k).push(n); } return m; };
+  const bars = new Map(singers.map(t => [t, byBar(t)]));
+  for (const t of singers) {
+    for (const [bar, notes] of bars.get(t)) {
+      if (notes.length < 2 || notes.filter(n => n.lyric).length > notes.length * 0.25) continue;
+      let best = null, bestScore = 0;
+      for (const o of singers) {
+        if (o === t) continue;
+        const on = new Map((bars.get(o).get(bar) || []).filter(n => n.lyric).map(n => [Math.round(n.start * 1000), n.lyric]));
+        if (on.size < 2) continue;
+        const score = notes.filter(n => on.has(Math.round(n.start * 1000))).length / notes.length;
+        if (score > bestScore) { bestScore = score; best = on; }
+      }
+      if (best && bestScore >= 0.6) for (const n of notes) if (!n.lyric) n.lyric = best.get(Math.round(n.start * 1000)) || '';
+    }
   }
 }
 
@@ -620,7 +642,7 @@ function buildSong({ title, tracks, measures, tempos, timeSigs }) {
   tracks.forEach(t => { seen[t.name] = (seen[t.name] || 0) + 1; });
   const nth = {};
   tracks.forEach(t => { if (seen[t.name] > 1) { nth[t.name] = (nth[t.name] || 0) + 1; t.name = `${t.name} ${nth[t.name]}`; } });
-  shareLyrics(tracks);
+  shareLyrics(tracks, measures);
   let endBeat = 0;
   for (const t of tracks) {
     t.lines = splitLines(t.notes);
