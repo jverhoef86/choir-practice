@@ -1,6 +1,7 @@
 // A singing session: scrolling note lanes per singer, pitch tracking, scoring, playback.
 import { makeClock, midiName } from './parsers.js';
 import { PitchDetector, freqToMidi } from './pitch.js';
+import { syncClock } from './sync.js';
 
 export const DIFFICULTIES = ['Easy', 'Medium', 'Hard'];
 const TOLERANCE = [2, 1, 0]; // semitones of slack (UltraStar-style)
@@ -24,12 +25,15 @@ function feedbackFor(acc) {
 }
 
 export class Session {
-  constructor({ engine, song, settings, players, canvas, audioBlob, onEnd, onPass, onMeasure }) {
+  constructor({ engine, song, settings, players, canvas, audioBlob, sync, onEnd, onPass, onMeasure }) {
     Object.assign(this, { engine, song, settings, players, canvas, onEnd, onPass, onMeasure });
     this.ctx = engine.ensure();
     this.g = canvas.getContext('2d');
     const s = settings;
-    const C = (this.clock = makeClock(song, parseFloat(s.bpm) || 0));
+    const bpm = parseFloat(s.bpm) || 0;
+    // Synced: beats map straight to times in the recording, so the notes follow its tempo.
+    this.synced = sync?.length > 1 && !(bpm > 0);
+    const C = (this.clock = this.synced ? syncClock(sync) : makeClock(song, bpm));
     this.measureBeats = song.measures.map(m => m.beat);
     this.measureTimes = song.measures.map(m => C.toSec(m.beat));
     this.tracks = song.tracks.map((tr, i) => ({

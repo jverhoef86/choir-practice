@@ -6,7 +6,7 @@
 import { unzip } from './zip.js';
 
 // Raise when the reader changes how existing files are read (the app then refreshes saved voice lists).
-export const READER_VERSION = 8;
+export const READER_VERSION = 9;
 
 const STEP = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
 const NAMES = ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B'];
@@ -16,7 +16,9 @@ export function midiName(m) {
   return NAMES[((m % 12) + 12) % 12] + (Math.floor(m / 12) - 1);
 }
 
-export async function parseScoreFile(name, buffer) {
+// opts.repeats: false = read the measures once, as printed; 'first' = when a 1st-ending bracket is
+// marked more than once, the first mark counts (default: the last one).
+export async function parseScoreFile(name, buffer, opts = {}) {
   const lower = (name || '').toLowerCase();
   const b = new Uint8Array(buffer);
   const isMidi = b[0] === 0x4d && b[1] === 0x54 && b[2] === 0x68 && b[3] === 0x64; // MThd
@@ -32,9 +34,9 @@ export async function parseScoreFile(name, buffer) {
     }
     if (!path || !files[path]) path = Object.keys(files).find(p => !p.startsWith('META-INF') && /\.(xml|musicxml)$/i.test(p));
     if (!path) throw new Error('No MusicXML found inside the .mxl file');
-    return parseMusicXML(decodeText(files[path]));
+    return parseMusicXML(decodeText(files[path]), opts);
   }
-  return parseMusicXML(decodeText(b));
+  return parseMusicXML(decodeText(b), opts);
 }
 
 function decodeText(bytes) {
@@ -55,6 +57,57 @@ const isGenericName = n => /^(p\d+|part\s*\d*|voice\s*\d*|voix|stem|staff\s*\d*|
 // so one choir voice comes back as several fragments that each cover only some measures.
 // A fragment is "on the page" in a measure when Audiveris gave that measure a width. Stitch the
 // fragments back together: in every measure, the n-th part on the page belongs to voice n.
+// Order in which the measures are played (indices + time through), or null when there are no repeats.
+function playOrder(parts, firstMark = false) {
+  const n = Math.min(...parts.map(p => p.measures.length));
+  if (!(n > 0)) return null;
+  const info = Array.from({ length: n }, () => ({ fwd: false, back: 0, start: null, stop: false }));
+  for (const p of parts) {
+    for (let i = 0; i < n; i++) {
+      for (const bl of children(p.measures[i].el, 'barline')) {
+        const r = child(bl, 'repeat'), e = child(bl, 'ending'), I = info[i];
+        if (r?.getAttribute('direction') === 'forward') I.fwd = true;
+        if (r?.getAttribute('direction') === 'backward') I.back = Math.max(I.back, parseInt(r.getAttribute('times')) || 2);
+        if (e) {
+          const type = e.getAttribute('type');
+          if (type === 'start') I.start = (e.getAttribute('number') || '1').split(/[,\s]+/).map(Number).filter(Boolean);
+          else I.stop = true;
+        }
+      }
+    }
+  }
+  if (!info.some(x => x.back)) return null;
+  // scans and some exports repeat the "1." bracket start: only one start before an end counts
+  let open = -1;
+  info.forEach((I, i) => {
+    if (I.start) { if (open < 0) open = i; else if (firstMark) I.start = null; else { info[open].start = null; open = i; } }
+    if (I.stop) open = -1;
+  });
+  const order = [];
+  let i = 0, start = 0, pass = 1;
+  const done = new Set(); // backward repeats already used up
+  let after = false; // just finished a repeat: the next measure may be its 2nd ending
+  while (i < n && order.length < n * 4) {
+    const I = info[i];
+    if (after && !I.start) pass = 1;
+    after = false;
+    if (I.fwd && i !== start) { start = i; pass = 1; }
+    if (I.start && !I.start.includes(pass)) { // not this time's ending: skip it
+      while (i < n - 1 && !info[i].stop && !(info[i].back && i > 0)) i++;
+      i++;
+      continue;
+    }
+    order.push({ i, pass });
+    if (I.back && !done.has(i)) {
+      if (pass < I.back) { pass++; i = start; continue; }
+      done.add(i);
+      after = true; start = i + 1;
+    } else if (I.stop && pass > 1) { pass = 1; start = i + 1; } // after the last ending
+    i++;
+  }
+  return order.length > n ? order : null;
+}
+
 function stitchScannedParts(root, partNames) {
   const parts = children(root, 'part').map(p => {
     const measures = children(p, 'measure');
@@ -103,7 +156,7 @@ function stitchScannedParts(root, partNames) {
   });
 }
 
-export function parseMusicXML(xml) {
+export function parseMusicXML(xml, opts = {}) {
   const doc = new DOMParser().parseFromString(xml, 'application/xml');
   if (doc.getElementsByTagName('parsererror').length) throw new Error('The file is not valid XML');
   const root = doc.documentElement;
@@ -121,6 +174,9 @@ export function parseMusicXML(xml) {
   const parts = (scanned && stitchScannedParts(root, partNames)) || children(root, 'part').map(p => ({
     name: partNames[p.getAttribute('id')], measures: children(p, 'measure').map(el => ({ el })), scanned,
   }));
+  // Play repeats the way a recording does: |: ... :| twice, with 1st/2nd endings.
+  const repeatOrder = playOrder(parts, opts.repeats === 'first'), order = opts.repeats === false ? null : repeatOrder;
+  if (order) for (const part of parts) part.measures = order.map(({ i, pass }) => ({ ...part.measures[i], pass }));
   let partIndex = 0;
   for (const part of parts) {
     const pname = part.name || `Part ${partIndex + 1}`;
@@ -131,13 +187,13 @@ export function parseMusicXML(xml) {
     const clefSigns = {}, rests = {}; // per staff: first clef (G/F/C); per voice: where it rests
     const starts = (partStarts[partIndex] = []); // where each measure starts in this part's own timeline
 
-    for (const { el: measure, state, src: from } of part.measures) {
+    for (const { el: measure, state, src: from, pass = 1 } of part.measures) {
       if (state && from !== src) ({ divisions, clefOctave } = state); // switched to another fragment
       src = from;
       const mStart = pos;
       let maxPos = pos;
       starts.push(mStart);
-      if (partIndex === 0) measures.push({ number: measure.getAttribute('number') || String(mIndex + 1), beat: mStart });
+      if (partIndex === 0) measures.push({ number: measure.getAttribute('number') || String(mIndex + 1), beat: mStart, pass });
       mIndex++;
       for (const el of measure.children) {
         switch (el.nodeName) {
@@ -207,7 +263,8 @@ export function parseMusicXML(xml) {
             children(notations, 'tied').forEach(t => tieTypes.push(t.getAttribute('type')));
             const tieStop = tieTypes.includes('stop'), tieStart = tieTypes.includes('start');
             let lyric = '';
-            const ly = child(el, 'lyric');
+            const lys = children(el, 'lyric'); // verse 2 on the second time through
+            const ly = lys.find(l => (l.getAttribute('number') || '1') === String(pass)) || lys[0];
             if (ly) {
               lyric = children(ly, 'text').map(text).join(' ').normalize('NFKC'); // OCR can return ligatures such as "ﬂ"
               const syl = text(child(ly, 'syllabic'));
@@ -310,7 +367,7 @@ export function parseMusicXML(xml) {
     partIndex++;
   }
   alignToBarGrid(partStarts, nominal, tracks, measures, tempos, timeSigs, scanned);
-  return buildSong({ title, tracks, measures, tempos, timeSigs });
+  return { ...buildSong({ title, tracks, measures, tempos, timeSigs }), hasRepeats: !!repeatOrder };
 }
 
 // Names for the two voices of a shared staff: from the part name ("Soprano Alto", "Men"), else by clef.

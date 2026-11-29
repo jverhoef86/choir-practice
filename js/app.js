@@ -4,6 +4,7 @@ import { AudioEngine } from './audio.js';
 import { Session, DIFFICULTIES } from './game.js';
 import { PitchDetector, freqToMidi } from './pitch.js';
 import { PdfView } from './pdfview.js';
+import { syncSong, syncKey } from './sync.js';
 import { SCAN_SERVER, APP_VERSION } from './config.js';
 
 const IS_MOBILE = /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) || matchMedia('(pointer: coarse)').matches;
@@ -116,7 +117,55 @@ async function showLibrary() {
       </section>
     </div>
   </div>`;
-  refreshVoiceLists(songs);
+  refreshVoiceLists(songs).then(() => syncAll());
+}
+
+// ---------------------------------------------------------------- recording sync
+// Notes are read with the repeat reading that matched the recording best.
+function readRec(rec) {
+  const ok = rec.sync && rec.sync.key === syncKey(rec, READER_VERSION);
+  return rec.files.score.blob.arrayBuffer().then(buf => parseScoreFile(rec.files.score.name, buf, { repeats: ok ? rec.sync.repeats : true }));
+}
+const needsSync = rec => rec.files?.score && rec.files?.audio && rec.sync?.key !== syncKey(rec, READER_VERSION) && rec.syncFailed !== syncKey(rec, READER_VERSION);
+const syncing = new Map(); // song id -> promise
+
+function syncRec(id) {
+  if (syncing.has(id)) return syncing.get(id);
+  const job = (async () => {
+    const rec = await store.getSong(id);
+    if (!rec || !needsSync(rec)) return rec;
+    const key = syncKey(rec, READER_VERSION);
+    const buf = await rec.files.score.blob.arrayBuffer();
+    let result = null;
+    try { result = await syncSong(rep => parseScoreFile(rec.files.score.name, buf, { repeats: rep }), rec.files.audio.blob); }
+    catch (e) { console.warn('sync failed', e); }
+    const fresh = await store.getSong(id); // may have changed meanwhile
+    if (!fresh || syncKey(fresh, READER_VERSION) !== key) return fresh;
+    if (result) { fresh.sync = { key, ...result, at: Date.now() }; delete fresh.syncFailed; }
+    else fresh.syncFailed = key;
+    await store.putSong(fresh);
+    return fresh;
+  })().finally(() => syncing.delete(id));
+  syncing.set(id, job);
+  return job;
+}
+
+async function syncAll() {
+  const songs = await store.listSongs();
+  let any = false;
+  for (const r of songs) {
+    if (!needsSync(r)) continue;
+    await syncRec(r.id);
+    any = true;
+  }
+  if (any && state.screen === 'library') showLibraryQuiet();
+}
+async function showLibraryQuiet() {
+  const songs = (await store.listSongs()).sort((a, b) => b.created - a.created);
+  const box = app.querySelector('.songs');
+  if (!box || state.screen !== 'library') return;
+  box.querySelectorAll('.song-card').forEach(el => el.remove());
+  box.insertAdjacentHTML('beforeend', songs.map(songCard).join(''));
 }
 
 // Re-read notes files with this app version's reader, so improvements also reach songs added earlier.
@@ -143,7 +192,7 @@ function songCard(r) {
     <div class="song-main">
       <h3>${esc(r.title)}</h3>
       <div class="chips">${(r.trackNames || []).map(n => `<span class="chip">${esc(n)}</span>`).join('')}</div>
-      <div class="files">${f.score ? '🎼 notes' : '⚠ no notes file yet'}${f.pdf ? ' · 📄 PDF' : ''}${f.audio ? ' · 🎧 recording' : ''}${r.highscores?.length ? ` · 🏆 best ${Math.max(...r.highscores.map(h => h.score))}` : ''}</div>
+      <div class="files">${f.score ? '🎼 notes' : '⚠ no notes file yet'}${f.pdf ? ' · 📄 PDF' : ''}${f.audio ? ' · 🎧 recording' + (f.score && r.sync?.key === syncKey(r, READER_VERSION) ? ' (synced)' : '') : ''}${r.highscores?.length ? ` · 🏆 best ${Math.max(...r.highscores.map(h => h.score))}` : ''}</div>
     </div>
     <div class="song-actions">
       <button class="primary" data-act="open" data-id="${r.id}">Practise</button>
@@ -199,7 +248,7 @@ function defaultSettings(song) {
   return {
     difficulty: 1, tempo: 100, startM: 0, endM: song ? song.measures.length - 1 : 0,
     loop: false, countIn: true, ghosts: false, latency: IS_MOBILE ? 180 : 100, bpm: '', window: 9,
-    audioOffset: 0, audioVolume: 0.8, showPdf: !NARROW(), volumes: {}, playerVoices: {},
+    audioOffset: 0, audioVolume: 0.8, followRec: true, showPdf: !NARROW(), volumes: {}, playerVoices: {},
   };
 }
 
@@ -221,7 +270,7 @@ async function openSong(id, err = '') {
   if (!rec) return showLibrary();
   let song = null;
   if (rec.files.score) {
-    try { song = await parseScoreFile(rec.files.score.name, await rec.files.score.blob.arrayBuffer()); }
+    try { song = await readRec(rec); }
     catch (e) { err = e.message; }
   }
   // A newer app version can read the same notes file differently (e.g. stitched scan fragments):
@@ -238,6 +287,7 @@ async function openSong(id, err = '') {
   const s = (state.settings = Object.assign(defaultSettings(song), rec.settings || {}));
   if (song) {
     const L = song.measures.length - 1;
+    if (s.mCount !== song.measures.length) { s.startM = 0; s.endM = L; s.mCount = song.measures.length; } // e.g. repeats now played
     s.startM = clamp(s.startM | 0, 0, L);
     s.endM = clamp(s.endM ?? L, s.startM, L);
     players.forEach((p, i) => {
@@ -246,6 +296,15 @@ async function openSong(id, err = '') {
   }
   await refreshDevices();
   renderSetup(err);
+  if (needsSync(rec)) {
+    syncRec(rec.id).then(fresh => {
+      if (state.screen !== 'setup' || state.rec?.id !== rec.id || !fresh) return;
+      if (fresh.sync?.key === syncKey(fresh, READER_VERSION)) {
+        toast(`The notes now follow the recording${fresh.sync.quality < 0.85 ? ' — but not everywhere: the notes and the recording differ in places' : ''}.`, 5000);
+        openSong(rec.id);
+      } else renderSetup();
+    });
+  }
   // Resume a scan that was still running when the app was closed.
   if (rec.scanJob && !rec.files.score && Date.now() - rec.scanJob.at < 55 * 60e3 && !scanJob) startScan();
 }
@@ -301,11 +360,11 @@ function mixRow(t, i) {
 
 function renderSetup(err = '') {
   const { rec, song } = state, s = state.settings;
-  const tracks = song?.tracks || [];
-  const mopts = song ? song.measures.map((m, i) => `<option value="${i}">${esc(m.number)}</option>`).join('') : '';
+  const tracks = song?.tracks || [], f = rec.files;
+  const mopts = song ? song.measures.map((m, i) => `<option value="${i}">${esc(m.number)}${m.pass > 1 ? ` (${m.pass}${m.pass === 2 ? 'nd' : m.pass === 3 ? 'rd' : 'th'} time)` : ''}</option>`).join('') : '';
+  const synced = f.score && f.audio && rec.sync?.key === syncKey(rec, READER_VERSION);
   const bpm0 = song ? Math.round(song.tempos[0].bpm) : '';
   const hs = (rec.highscores || []).slice().sort((a, b) => b.score - a.score).slice(0, 10);
-  const f = rec.files;
   app.innerHTML = `
   <div class="screen setup">
     <div class="screen-bar">
@@ -360,8 +419,11 @@ function renderSetup(err = '') {
             <label>Tempo override (BPM)<input type="number" min="20" max="300" step="1" placeholder="${bpm0} (from the score)" value="${esc(s.bpm)}" data-s="bpm"></label>
             <label>Latency compensation (ms)<input type="number" min="0" max="500" step="10" value="${s.latency}" data-s="latency" data-type="num"></label>
             <label>Visible time window (s)<input type="number" min="4" max="20" step="1" value="${s.window}" data-s="window" data-type="num"></label>
+            ${f.audio && f.score ? `<label class="check"><input type="checkbox" data-s="followRec" ${s.followRec !== false ? 'checked' : ''} ${synced ? '' : 'disabled'}> Notes follow the recording's timing</label>
+            <p class="hint">${synced ? `✓ Synced to the recording${rec.sync.quality < 0.85 ? ` — about ${Math.round(rec.sync.quality * 100)}% fits well; where the notes and the recording differ (misread repeats, extra bars) it can drift` : ''}.` : syncing.has(rec.id) ? '⏳ Listening to the recording to line the notes up…' : rec.syncFailed ? '⚠ Could not sync to this recording.' : ''}
+            <button class="ghost small" data-act="resync" ${syncing.has(rec.id) ? 'disabled' : ''}>🔄 Sync again</button></p>` : ''}
             ${f.audio ? `<label>Recording offset (s)<input type="number" step="0.05" value="${s.audioOffset}" data-s="audioOffset" data-type="num"></label>
-            <p class="hint">Offset = the time in the recording where the first measure starts. If the recording is faster or slower than the score, set the tempo override to its BPM.</p>` : ''}
+            <p class="hint">${synced && s.followRec !== false ? 'Fine-tuning: a positive offset makes the recording play earlier, negative later. A tempo override switches the sync off.' : 'Offset = the time in the recording where the first measure starts. If the recording is faster or slower than the score, set the tempo override to its BPM.'}</p>` : ''}
           </div>
         </details>
       </section>
@@ -466,6 +528,7 @@ async function startSinging() {
   session = new Session({
     engine, song, settings: s, players: singers, canvas,
     audioBlob: rec.files.audio?.blob,
+    sync: s.followRec !== false && rec.files.audio && rec.sync?.key === syncKey(rec, READER_VERSION) ? rec.sync.points : null,
     onEnd: showResults,
     onPass: (res, n) => {
       const sung = res.filter(r => !r.listen);
@@ -603,6 +666,16 @@ const actions = {
     if (pdfView) { pdfView.destroy(); pdfView = null; }
   },
   start: () => startSinging(),
+  resync: async () => {
+    const rec = state.rec;
+    if (!rec) return;
+    delete rec.sync; delete rec.syncFailed;
+    const fresh = await store.getSong(rec.id);
+    delete fresh.sync; delete fresh.syncFailed;
+    fresh.settings = state.settings;
+    await store.putSong(fresh);
+    openSong(rec.id);
+  },
   'add-player': () => {
     const n = players.length;
     const p = { id: uid(), name: `Singer ${n + 1}`, color: COLORS[n % COLORS.length], deviceId: '', channel: 'mono' };

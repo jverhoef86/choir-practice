@@ -43,4 +43,8 @@ You can also convert files yourself: MuseScore Studio (*File → Import PDF*, th
 (offline). CPDL often has MusicXML/MIDI files already.
 
 ## Limitations
-Repeats/voltas aren't expanded. A recording is synced with one offset and a constant tempo (set the BPM override to match it), so it won't follow rubato.
+When a song has both notes and a recording, the app listens to the recording (in your browser, nothing is uploaded)
+and lines the notes up with it bar by bar, so the notes follow its tempo, slow-downs included. Repeats with 1st/2nd
+endings are played. Because scans often misread repeat signs, the app tries the score with and without its repeats and
+keeps whichever matches the recording best. Where the notes and the recording really differ (missing or extra bars,
+D.C./D.S. jumps, which aren't followed) the sync can drift there; *Timing & sync* says how much of the song fits well.
