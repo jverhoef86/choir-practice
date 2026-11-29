@@ -6,7 +6,7 @@
 import { unzip } from './zip.js';
 
 // Raise when the reader changes how existing files are read (the app then refreshes saved voice lists).
-export const READER_VERSION = 5;
+export const READER_VERSION = 6;
 
 const STEP = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
 const NAMES = ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B'];
@@ -309,7 +309,7 @@ export function parseMusicXML(xml) {
     });
     partIndex++;
   }
-  alignToBarGrid(partStarts, nominal, tracks, measures, tempos, timeSigs);
+  alignToBarGrid(partStarts, nominal, tracks, measures, tempos, timeSigs, scanned);
   return buildSong({ title, tracks, measures, tempos, timeSigs });
 }
 
@@ -364,19 +364,31 @@ function splitClosedStaff(vs) {
 // Every part keeps its own clock, so one misread rhythm (common in scans) would push that voice out of
 // step with the others for the rest of the song. Put all parts on one bar grid: each measure gets the
 // length most parts agree on (or the time signature's), and notes keep their place inside the measure.
-function alignToBarGrid(partStarts, nominal, tracks, measures, tempos, timeSigs) {
+function alignToBarGrid(partStarts, nominal, tracks, measures, tempos, timeSigs, scanned) {
   const count = Math.min(...partStarts.map(s => s.length - 1));
   if (!(count > 0)) return;
-  const grid = [0];
+  const lens = [];
   for (let m = 0; m < count; m++) {
     const votes = new Map();
     for (const s of partStarts) { const l = Math.round((s[m + 1] - s[m]) * 1e4) / 1e4; votes.set(l, (votes.get(l) || 0) + 1); }
     const top = Math.max(...votes.values());
     const best = [...votes.keys()].filter(l => votes.get(l) === top);
     const nom = nominal[m] ?? 4;
-    const len = best.length === 1 ? best[0] : best.some(l => Math.abs(l - nom) < 1e-3) ? nom : Math.max(...best);
-    grid.push(grid[m] + len);
+    lens.push(best.length === 1 ? best[0] : best.some(l => Math.abs(l - nom) < 1e-3) ? nom : Math.max(...best));
   }
+  if (scanned) {
+    // A scan can misread a rhythm in every voice of a bar at once (an extra or missing beat). A bar length
+    // that differs from the time signature and occurs only once or twice is such a misreading; real changes
+    // (a 9/8 section) recur. The first and last bars may be short (pickup / final bar).
+    const freq = {};
+    lens.forEach(l => { freq[l] = (freq[l] || 0) + 1; });
+    for (let m = 1; m < count - 1; m++) {
+      const nom = nominal[m] ?? 4;
+      if (Math.abs(lens[m] - nom) > 1e-3 && freq[lens[m]] < 3) lens[m] = nom;
+    }
+  }
+  const grid = [0];
+  lens.forEach((l, m) => grid.push(grid[m] + l));
   const mapper = starts => (t, isEnd) => {
     let m = 0;
     while (m < count - 1 && (isEnd ? starts[m + 1] < t - 1e-6 : starts[m + 1] <= t + 1e-6)) m++;
